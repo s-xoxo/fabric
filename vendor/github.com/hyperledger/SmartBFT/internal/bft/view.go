@@ -319,7 +319,7 @@ func (v *View) setup() {
 		v.restoredCount = 0
 	}
 
-	if v.resendTick == nil && v.depth() > 1 && v.SelfID == v.LeaderID && v.PrePrepareResendInterval > 0 {
+	if v.resendTick == nil && v.SelfID == v.LeaderID && v.PrePrepareResendInterval > 0 { // exp: also at depth one
 		v.resendTicker = time.NewTicker(v.PrePrepareResendInterval)
 		v.resendTick = v.resendTicker.C
 	}
