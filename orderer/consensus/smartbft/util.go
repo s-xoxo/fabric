@@ -50,6 +50,8 @@ type RuntimeConfig struct {
 	LastConfigBlock        *cb.Block
 	Nodes                  []uint64
 	consenters             []*cb.Consenter
+	// pipeline holds the node-local pipeline options, applied to the configuration of every config block
+	pipeline PipelineConfig
 }
 
 // BlockCommitted updates the config from the block
@@ -59,6 +61,7 @@ func (rtc RuntimeConfig) BlockCommitted(block *cb.Block, bccsp bccsp.BCCSP) (Run
 	}
 	return RuntimeConfig{
 		consenters:             rtc.consenters,
+		pipeline:               rtc.pipeline,
 		BFTConfig:              rtc.BFTConfig,
 		id:                     rtc.id,
 		logger:                 rtc.logger,
@@ -81,9 +84,11 @@ func (rtc RuntimeConfig) configBlockCommitted(block *cb.Block, bccsp bccsp.BCCSP
 	if err != nil {
 		return RuntimeConfig{}, err
 	}
+	bftConfig = rtc.pipeline.Apply(bftConfig, rtc.logger)
 
 	return RuntimeConfig{
 		consenters:             nodeConf.consenters,
+		pipeline:               rtc.pipeline,
 		BFTConfig:              bftConfig,
 		isConfig:               true,
 		id:                     rtc.id,

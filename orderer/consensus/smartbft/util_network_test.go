@@ -47,6 +47,9 @@ type ConfigInfo struct {
 	numsOfConfigBlocks     []uint64
 	lock                   sync.RWMutex
 	leaderHeartbeatTimeout time.Duration
+	// pipelineDepth and batchMaxCount, when set, replace the pipeline depth of one and the batch size of 100
+	pipelineDepth uint64
+	batchMaxCount uint64
 }
 
 func NewConfigInfo(t *testing.T) *ConfigInfo {
@@ -466,6 +469,12 @@ func createBFTChainUsingMocks(t *testing.T, node *Node, configInfo *ConfigInfo) 
 	config := createBFTConfiguration(node)
 	if configInfo.leaderHeartbeatTimeout != 0 {
 		config.LeaderHeartbeatTimeout = configInfo.leaderHeartbeatTimeout
+	}
+	if configInfo.pipelineDepth != 0 {
+		config.PipelineDepthMax = configInfo.pipelineDepth
+	}
+	if configInfo.batchMaxCount != 0 {
+		config.RequestBatchMaxCount = configInfo.batchMaxCount
 	}
 
 	blockPuller := smartBFTMocks.NewBlockPuller(t)

@@ -69,6 +69,64 @@ func TestSuccessfulTxPropagation(t *testing.T) {
 }
 
 // Scenario:
+// 1. Start a network of 4 nodes whose leader may have 4 blocks in flight, each block holding a single TX
+// 2. Submit TXs in a burst, so that blocks are proposed and verified before the blocks they follow are committed
+// 3. Wait for the TXs to be received by all nodes and make sure every ledger is the same hash chain
+// 4. Restart all nodes, submit another burst and check again
+func TestPipelinedTxPropagation(t *testing.T) {
+	dir := t.TempDir()
+	channelId := "testchannel"
+
+	// start a network
+	networkSetupInfo := NewNetworkSetupInfo(t, channelId, dir)
+	networkSetupInfo.configInfo.pipelineDepth = 4
+	networkSetupInfo.configInfo.batchMaxCount = 1
+	nodeMap := networkSetupInfo.CreateNodes(4)
+	networkSetupInfo.StartAllNodes()
+
+	// wait until all nodes have the genesis block in their ledger
+	for _, node := range nodeMap {
+		node.State.WaitLedgerHeightToBe(1)
+	}
+
+	requireSameHashChain := func(height int) {
+		for _, node := range nodeMap {
+			node.State.WaitLedgerHeightToBe(height)
+		}
+		reference := nodeMap[1].State.GetLedgerArray()
+		for i := 1; i < height; i++ {
+			require.Equal(t, uint64(i), reference[i].GetHeader().GetNumber())
+			require.Equal(t, protoutil.BlockHeaderHash(reference[i-1].GetHeader()), reference[i].GetHeader().GetPreviousHash())
+			require.Len(t, reference[i].GetData().GetData(), 1)
+		}
+		for _, node := range nodeMap {
+			ledger := node.State.GetLedgerArray()
+			for i := 1; i < height; i++ {
+				require.Equal(t, protoutil.BlockHeaderBytes(reference[i].GetHeader()), protoutil.BlockHeaderBytes(ledger[i].GetHeader()))
+			}
+		}
+	}
+
+	// send a burst of txs to all nodes and wait until each one is a block of each ledger
+	const burst = 20
+	for i := 0; i < burst; i++ {
+		env := createEndorserTxEnvelope(fmt.Sprintf("TEST_MESSAGE #%d", i), channelId)
+		require.NoError(t, networkSetupInfo.SendTxToAllAvailableNodes(env))
+	}
+	requireSameHashChain(1 + burst)
+
+	// restarting all nodes
+	err := networkSetupInfo.RestartAllNodes()
+	require.NoError(t, err)
+
+	for i := burst; i < 2*burst; i++ {
+		env := createEndorserTxEnvelope(fmt.Sprintf("TEST_MESSAGE #%d", i), channelId)
+		require.NoError(t, networkSetupInfo.SendTxToAllAvailableNodes(env))
+	}
+	requireSameHashChain(1 + 2*burst)
+}
+
+// Scenario:
 // 1. Start a network of 4 nodes
 // 2. Submit a TX and wait for the TX to be received by all nodes
 // 3. Stop the leader and wait for a new one to be elected

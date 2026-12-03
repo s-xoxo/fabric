@@ -67,6 +67,7 @@ type Consenter struct {
 	SignerSerializer SignerSerializer
 	Registrar        *multichannel.Registrar
 	WALBaseDir       string
+	Pipeline         PipelineConfig
 	ClusterDialer    *cluster.PredicateDialer
 	Conf             *localconfig.TopLevel
 	Metrics          *Metrics
@@ -99,6 +100,11 @@ func New(
 
 	logger.Infof("WAL Directory is %s", walConfig.WALDir)
 
+	var pipelineConfig PipelineConfig
+	if err = mapstructure.WeakDecode(conf.Consensus, &pipelineConfig); err != nil {
+		logger.Panicf("Failed to decode consensus pipeline configuration: %s", err)
+	}
+
 	mpc := &MetricProviderConverter{
 		MetricsProvider: metricsProvider,
 	}
@@ -112,6 +118,7 @@ func New(
 		Chains:           r,
 		SignerSerializer: signerSerializer,
 		WALBaseDir:       walConfig.WALDir,
+		Pipeline:         pipelineConfig,
 		Metrics:          NewMetrics(metricsProvider),
 		MetricsBFT:       api.NewMetrics(mpc, "channel"),
 		MetricsWalBFT:    wal.NewMetrics(mpc, "channel"),
@@ -192,6 +199,7 @@ func (c *Consenter) HandleChain(support consensus.ConsenterSupport, metadata *cb
 	if err != nil {
 		return nil, errors.Wrap(err, "failed parsing smartbft configuration")
 	}
+	config = c.Pipeline.Apply(config, c.Logger)
 	c.Logger.Debugf("SmartBFT-Go config: %+v", config)
 
 	configValidator := &ConfigBlockValidator{

@@ -41,15 +41,30 @@ type Assembler struct {
 func (a *Assembler) AssembleProposal(metadata []byte, requests [][]byte) (nextProp types.Proposal) {
 	rtc := a.RuntimeConfig.Load().(RuntimeConfig)
 
-	lastConfigBlockNum := rtc.LastConfigBlock.GetHeader().GetNumber()
-	lastBlock := rtc.LastBlock
+	return a.assemble(metadata, requests, rtc.LastBlock.GetHeader(), rtc.LastConfigBlock.GetHeader().GetNumber())
+}
 
+// AssembleProposalAfter assembles a proposal that follows prev, a proposal that was not yet delivered,
+// rather than the last block of the ledger. The consensus library calls it instead of AssembleProposal
+// when its pipeline depth is above one and the leader has a proposal in flight (api.PipelineAssembler).
+func (a *Assembler) AssembleProposalAfter(metadata []byte, requests [][]byte, prev types.Proposal) types.Proposal {
+	prevHeader, lastConfigBlockNum, err := headerAndLastConfigOf(prev)
+	if err != nil {
+		a.Logger.Panicf("Programming error, the previous proposal is not a block: %v", err)
+	}
+
+	return a.assemble(metadata, requests, prevHeader, lastConfigBlockNum)
+}
+
+// assemble builds the block that follows the block with the given header, lastConfigBlockNum being the number
+// of the last config block as of that block.
+func (a *Assembler) assemble(metadata []byte, requests [][]byte, lastHeader *cb.BlockHeader, lastConfigBlockNum uint64) types.Proposal {
 	if len(requests) == 0 {
 		a.Logger.Panicf("Programming error, no requests in proposal")
 	}
 	batchedRequests := singleConfigTxOrSeveralNonConfigTx(requests, a.Logger)
 
-	block := protoutil.NewBlock(lastBlock.GetHeader().GetNumber()+1, protoutil.BlockHeaderHash(lastBlock.GetHeader()))
+	block := protoutil.NewBlock(lastHeader.GetNumber()+1, protoutil.BlockHeaderHash(lastHeader))
 	block.Data = &cb.BlockData{Data: batchedRequests}
 	block.Header.DataHash = protoutil.ComputeBlockDataHash(block.GetData())
 
@@ -82,6 +97,26 @@ func (a *Assembler) AssembleProposal(metadata []byte, requests [][]byte) (nextPr
 	}
 
 	return prop
+}
+
+// headerAndLastConfigOf returns the header of the block a proposal carries and the number of the last config
+// block as of that block: the block itself when it is a config block, else the one its metadata points to.
+func headerAndLastConfigOf(proposal types.Proposal) (*cb.BlockHeader, uint64, error) {
+	block, err := ProposalToBlock(proposal)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if protoutil.IsConfigBlock(block) {
+		return block.GetHeader(), block.GetHeader().GetNumber(), nil
+	}
+
+	lastConfigBlockNum, err := protoutil.GetLastConfigIndexFromBlock(block)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return block.GetHeader(), lastConfigBlockNum, nil
 }
 
 func singleConfigTxOrSeveralNonConfigTx(requests [][]byte, logger Logger) [][]byte {

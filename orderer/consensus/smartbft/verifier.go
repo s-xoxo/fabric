@@ -102,11 +102,51 @@ func (v *Verifier) VerifyProposal(proposal types.Proposal) ([]types.RequestInfo,
 	}
 
 	rtc := v.RuntimeConfig.Load().(RuntimeConfig)
-	if err := verifyHashChainAndDataHash(block, rtc.LastCommittedBlockHash); err != nil {
+
+	return v.verifyBlock(block, proposal, rtc.LastCommittedBlockHash, rtc.LastConfigBlock.GetHeader().GetNumber())
+}
+
+// VerifyProposalAfter verifies a proposal that follows prev, a proposal that was not yet delivered, rather
+// than the last block of the ledger. The consensus library calls it instead of VerifyProposal when its
+// pipeline depth is above one and the proposal of the previous sequence is still in flight (api.PipelineVerifier).
+func (v *Verifier) VerifyProposalAfter(proposal, prev types.Proposal) ([]types.RequestInfo, error) {
+	block, err := ProposalToBlock(proposal)
+	if err != nil {
 		return nil, err
 	}
 
-	requests, err := v.verifyBlockDataAndMetadata(block, proposal.Metadata)
+	prevHeader, lastConfig, err := headerAndLastConfigOf(prev)
+	if err != nil {
+		return nil, errors.Wrap(err, "bad previous proposal")
+	}
+
+	if block.GetHeader().GetNumber() != prevHeader.GetNumber()+1 {
+		return nil, errors.Errorf("block number is %d but expected %d", block.GetHeader().GetNumber(), prevHeader.GetNumber()+1)
+	}
+
+	return v.verifyBlock(block, proposal, hex.EncodeToString(protoutil.BlockHeaderHash(prevHeader)), lastConfig)
+}
+
+// IsBarrier returns true if the proposal carries a config block. Committing a config block changes the
+// verification sequence, the consenters and the last config block that the blocks after it point to,
+// so it is decided alone (api.PipelineBarrier).
+func (v *Verifier) IsBarrier(proposal types.Proposal) bool {
+	block, err := ProposalToBlock(proposal)
+	if err != nil {
+		return false
+	}
+
+	return protoutil.IsConfigBlock(block)
+}
+
+// verifyBlock verifies the block of a proposal that follows the block whose header hash is prevHeaderHash,
+// lastConfig being the number of the last config block as of that block.
+func (v *Verifier) verifyBlock(block *cb.Block, proposal types.Proposal, prevHeaderHash string, lastConfig uint64) ([]types.RequestInfo, error) {
+	if err := verifyHashChainAndDataHash(block, prevHeaderHash); err != nil {
+		return nil, err
+	}
+
+	requests, err := v.verifyBlockDataAndMetadata(block, proposal.Metadata, lastConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +300,7 @@ func verifyHashChainAndDataHash(block *cb.Block, prevHeaderHash string) error {
 	return nil
 }
 
-func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte) ([]types.RequestInfo, error) {
+func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte, lastConfig uint64) ([]types.RequestInfo, error) {
 	if block.GetData() == nil || len(block.GetData().GetData()) == 0 {
 		return nil, errors.New("empty block data")
 	}
@@ -297,9 +337,6 @@ func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte) 
 			metadataInBlock.GetViewId(), metadataInBlock.GetLatestSequence(),
 		)
 	}
-
-	rtc := v.RuntimeConfig.Load().(RuntimeConfig)
-	lastConfig := rtc.LastConfigBlock.GetHeader().GetNumber()
 
 	if protoutil.IsConfigBlock(block) {
 		lastConfig = block.GetHeader().GetNumber()

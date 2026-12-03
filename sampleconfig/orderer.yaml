@@ -336,3 +336,18 @@ Consensus:
   # SnapDir specifies the location at which snapshots for etcd/raft are
   # stored. Each channel will have its own subdir named after channel ID.
   SnapDir: /var/hyperledger/production/orderer/etcdraft/snapshot
+
+  # For smartbft, the following options control the pipelining of the consensus
+  # library. They are local to the orderer and are not part of the channel
+  # configuration, so every consenter of a channel must be given the same values.
+
+  # PipelineDepthMax is the maximum number of proposals a leader may have in
+  # flight at the same time. 1 keeps the original behaviour of one proposal at
+  # a time. A value above 1 requires leader rotation to be off and
+  # PipelineDepthMax * RequestBatchMaxCount <= RequestPoolSize in the channel
+  # configuration, otherwise it is ignored with a warning.
+  PipelineDepthMax: 1
+
+  # AdaptiveBatch lets the consensus library adjust the batch size and timeout
+  # at runtime.
+  AdaptiveBatch: false

@@ -147,8 +147,9 @@ func NewChain(
 	lastConfigBlock := LastConfigBlockFromLedgerOrPanic(support, c.Logger)
 
 	rtc := RuntimeConfig{
-		logger: logger,
-		id:     selfID,
+		logger:   logger,
+		id:       selfID,
+		pipeline: pipelineConfigOf(config),
 	}
 	rtc, err := rtc.BlockCommitted(lastConfigBlock, bccsp)
 	if err != nil {
@@ -256,6 +257,7 @@ func bftSmartConsensusBuild(
 		WALInitialContent: walInitState, // Read from WAL entries
 		Application:       c,
 		Assembler:         c.assembler,
+		PipelineBarrier:   c.verifier,
 		RequestInspector:  requestInspector,
 		Synchronizer:      sync,
 		Comm:              egressCommFactory(c.RuntimeConfig, c.Channel, c.Comm),
