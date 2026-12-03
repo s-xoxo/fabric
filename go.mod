@@ -115,4 +115,4 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261019180522-ce908d29299b // indirect
 )
 
-replace github.com/hyperledger/SmartBFT => github.com/s-xoxo/SmartBFT v1.0.3-0.20261203122507-f6903d8cb208
+replace github.com/hyperledger/SmartBFT => github.com/s-xoxo/SmartBFT v1.0.3-0.20261203132528-3985d7750289

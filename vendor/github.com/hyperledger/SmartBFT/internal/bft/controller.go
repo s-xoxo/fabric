@@ -87,6 +87,9 @@ type PipelineView interface {
 	// LastProposal is the last proposal of the view: the last one proposed in it, or before any the highest
 	// of the proposals in flight it started with. nil if it has none.
 	LastProposal() *types.Proposal
+	// FollowerLag is how far the slowest follower that can still catch up lags behind the leader of the
+	// view, in delivered sequences; zero unless the view tracks it (Configuration.AdaptiveDepth).
+	FollowerLag() uint64
 }
 
 // ProposerBuilder builds a new Proposer
@@ -161,6 +164,11 @@ type Controller struct {
 	barrierLock  sync.Mutex
 	barrierView  Proposer
 	parkedTokens uint64
+	// DepthGovernor lowers the number of proposals in flight while a follower lags (AdaptiveDepth); nil
+	// keeps it at the pipeline depth. The tokens it holds back are counted in withheldTokens, so that
+	// len(tokens) + in flight + parked + withheld == W. Both are used by the controller's goroutine only.
+	DepthGovernor  *DepthGovernor
+	withheldTokens uint64
 
 	verificationSequence atomic.Uint64
 
@@ -413,6 +421,11 @@ func (c *Controller) startView(proposalSequence uint64) {
 	// view did not deliver are proposed again by this one.
 	c.RequestPool.UnreserveAll()
 	c.clearBarrier()
+	if c.DepthGovernor != nil {
+		// A view starts at the pipeline depth: the tokens withheld from the previous one are gone with it.
+		c.DepthGovernor.Reset()
+		c.withheldTokens = 0
+	}
 
 	role := Follower
 	leader, _ := c.iAmTheLeader()
@@ -696,7 +709,7 @@ func (c *Controller) decide(d decision) {
 		}
 		// R2: the delivered proposal frees one slot of the pipeline; a delivered barrier also frees the
 		// tokens that were parked behind it.
-		c.acquireLeaderTokens(currView, 1+c.releaseBarrier(d))
+		c.acquireLeaderTokens(currView, c.governTokens(currView, 1+c.releaseBarrier(d)))
 	}
 }
 
@@ -920,6 +933,35 @@ func (c *Controller) acquireLeaderTokens(view Proposer, n uint64) {
 			return
 		}
 	}
+}
+
+// governTokens takes the number of tokens a decision of the given view returns and gives the number to issue.
+// Without a depth governor that is the same number. With one, tokens are withheld while the governor lowers
+// the depth in effect, and issued again when it raises it, so that the leader has at most that many proposals
+// in flight. The depth in effect is at least one, so a token always remains in circulation.
+func (c *Controller) governTokens(view Proposer, n uint64) uint64 {
+	if c.DepthGovernor == nil {
+		return n
+	}
+
+	before, lag := c.DepthGovernor.Depth(), view.FollowerLag()
+	depth := c.DepthGovernor.OnDecision(lag)
+	if depth != before {
+		c.Logger.Infof("Pipeline depth in effect: %d --> %d (follower lag %d)", before, depth, lag)
+	}
+
+	withhold := c.depth() - depth
+	switch {
+	case withhold > c.withheldTokens:
+		taken := min(n, withhold-c.withheldTokens)
+		c.withheldTokens += taken
+		n -= taken
+	case withhold < c.withheldTokens:
+		n += c.withheldTokens - withhold
+		c.withheldTokens = withhold
+	}
+
+	return n
 }
 
 // barrierEnabled tells whether barriers are in effect: the application tells them apart and the depth is above one.

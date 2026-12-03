@@ -416,6 +416,8 @@ type ProposalMaker struct {
 	PrePrepareResendInterval time.Duration
 	// Barrier tells which proposals a view with a depth above one processes alone; nil means none.
 	Barrier api.PipelineBarrier
+	// AdaptiveDepth makes the leader of a view with a depth above one track the lag of its followers.
+	AdaptiveDepth bool
 }
 
 // NewProposer returns a new view
@@ -448,6 +450,7 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 		PipelineDepth:            pm.PipelineDepth,
 		PrePrepareResendInterval: pm.PrePrepareResendInterval,
 		Barrier:                  pm.Barrier,
+		AdaptiveDepth:            pm.AdaptiveDepth,
 	}
 
 	view.ViewSequences.Store(ViewSequence{
@@ -744,4 +747,11 @@ func acceptDepth(depth uint64) uint64 {
 		return 1
 	}
 	return storedWindows * depth
+}
+
+// followerLagLimit is the lag above which a leader stops waiting for a follower (View.FollowerLag): the
+// follower's window is that far below the leader's, so the highest sequence the leader has in flight is
+// outside what the follower accepts.
+func followerLagLimit(depth uint64) uint64 {
+	return acceptDepth(depth) - depth
 }

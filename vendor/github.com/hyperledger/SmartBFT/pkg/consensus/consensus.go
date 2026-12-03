@@ -360,6 +360,7 @@ func (c *Consensus) proposalMaker() *algorithm.ProposalMaker {
 		PipelineDepth:            c.Config.EffectivePipelineDepth(),
 		PrePrepareResendInterval: c.prePrepareResendInterval(),
 		Barrier:                  c.PipelineBarrier,
+		AdaptiveDepth:            c.Config.AdaptiveDepth,
 	}
 }
 
@@ -473,6 +474,9 @@ func (c *Consensus) createComponents() {
 		State:              c.state,
 		InFlight:           c.inFlight,
 		MetricsView:        c.Metrics.MetricsView,
+	}
+	if depth := c.Config.EffectivePipelineDepth(); c.Config.AdaptiveDepth && depth > 1 {
+		c.controller.DepthGovernor = algorithm.NewDepthGovernor(depth)
 	}
 	c.controller.Deliver = &algorithm.MutuallyExclusiveDeliver{C: c.controller}
 

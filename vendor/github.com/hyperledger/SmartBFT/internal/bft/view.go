@@ -111,6 +111,9 @@ type View struct {
 	// delivered, so a barrier in flight is the only proposal in flight, as every proposal is with a depth of
 	// one. nil means no proposal is a barrier; with a depth of one it is never asked.
 	Barrier api.PipelineBarrier
+	// AdaptiveDepth makes the leader of a view with a depth above one keep track of how far its followers
+	// lag behind it (FollowerLag), for the controller to lower the number of proposals in flight.
+	AdaptiveDepth bool
 	// Runtime
 	lastVotedProposalByID map[uint64]*protos.Commit
 	incMsgs               chan *incMsg
@@ -146,6 +149,11 @@ type View struct {
 	// fires, unless the depth is above one and this node leads the view (tests inject a channel).
 	resendTick   <-chan time.Time
 	resendTicker *time.Ticker
+	// followerNext holds, per follower, the sequence after the highest one it voted for in this view, and
+	// followerLag what FollowerLag returns. followerNext is nil unless this node leads the view with a depth
+	// above one and AdaptiveDepth; only the view goroutine touches it.
+	followerNext map[uint64]uint64
+	followerLag  atomic.Uint64
 
 	// prePrepareBegin records, per proposal sequence, when this node accepted the pre-prepare,
 	// so that view_latency_batch_processing is measured for the sequence that is committed.
@@ -323,6 +331,18 @@ func (v *View) setup() {
 		v.resendTicker = time.NewTicker(v.PrePrepareResendInterval)
 		v.resendTick = v.resendTicker.C
 	}
+
+	v.followerNext = nil
+	v.followerLag.Store(0)
+	if v.AdaptiveDepth && v.depth() > 1 && v.SelfID == v.LeaderID {
+		// Every follower starts where the view starts: it lags once the leader delivers and it did not vote.
+		v.followerNext = make(map[uint64]uint64, len(v.NodesList))
+		for _, id := range v.NodesList {
+			if id != v.SelfID {
+				v.followerNext[id] = v.ProposalSequence
+			}
+		}
+	}
 }
 
 // slot returns the state of the given sequence, creating it when it is the first message for that sequence:
@@ -399,6 +419,7 @@ func (v *View) processMsg(sender uint64, m *protos.Message) {
 	//   anything else   too old or too far ahead: find out whether we need to sync
 	// With W=1 this is: the previous sequence, the current one, the next one (A=1), and the rest.
 	low, depth := v.ProposalSequence, v.depth()
+	v.recordFollowerVote(sender, msgProposalSeq, m)
 	if msgProposalSeq < low && low-msgProposalSeq <= depth {
 		v.handlePrevSeqMessage(msgProposalSeq, sender, m)
 		return
@@ -1246,6 +1267,7 @@ func (v *View) tryDeliver() {
 		v.Logger.Infof("Deciding on seq %d", slot.seq)
 		// first make preparations for the next sequence so that the view will be ready to continue right after delivery
 		v.advanceLow()
+		v.updateFollowerLag()
 		signatures := make([]types.Signature, 0, len(slot.signatures)+1)
 		signatures = append(signatures, slot.signatures...)
 		signatures = append(signatures, *slot.mySig)
@@ -1283,6 +1305,42 @@ func (v *View) advanceLow() {
 	v.MetricsView.DecisionsInView.Set(float64(v.DecisionsInView))
 
 	v.Logger.Infof("Sequence: %d-->%d", prevSeq, nextSeq)
+}
+
+// recordFollowerVote notes how far the sender got: a prepare or a commit for a sequence tells that the
+// sender received the pre-prepares up to it. Only a leader that tracks its followers records anything.
+func (v *View) recordFollowerVote(sender, seq uint64, m *protos.Message) {
+	if v.followerNext == nil || (m.GetPrepare() == nil && m.GetCommit() == nil) {
+		return
+	}
+	if next, tracked := v.followerNext[sender]; tracked && seq >= next {
+		v.followerNext[sender] = seq + 1
+	}
+}
+
+// updateFollowerLag computes, after a delivery, how far the slowest follower that can still catch up lags
+// behind the low watermark: the number of delivered sequences above the highest one it voted for. A
+// follower that lags by more than followerLagLimit no longer keeps what the leader sends and has to sync
+// (or is down); waiting for it does not help, so it is left out.
+func (v *View) updateFollowerLag() {
+	if v.followerNext == nil {
+		return
+	}
+	low, limit := v.ProposalSequence, followerLagLimit(v.depth())
+	var lag uint64
+	for _, next := range v.followerNext {
+		if next >= low || low-next > limit {
+			continue
+		}
+		lag = max(lag, low-next)
+	}
+	v.followerLag.Store(lag)
+}
+
+// FollowerLag returns how far the slowest follower that can still catch up lags behind this leader, as of
+// the last delivery. It is zero on a follower, with a depth of one, and without AdaptiveDepth.
+func (v *View) FollowerLag() uint64 {
+	return v.followerLag.Load()
 }
 
 // gcSlots forgets the delivered sequences below the window that answers lagging nodes.

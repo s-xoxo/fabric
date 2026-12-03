@@ -93,6 +93,11 @@ type Configuration struct {
 	// AdaptiveBatch, when true, allows the batcher to adjust the batch size and timeout at runtime.
 	// Not implemented yet: the field is plumbing only. The default (false) is the original behaviour.
 	AdaptiveBatch bool
+	// AdaptiveDepth, when true, lets a leader with a PipelineDepthMax above one keep fewer proposals in
+	// flight while a follower lags behind it, and return to PipelineDepthMax once that follower caught up.
+	// The default (false) keeps up to PipelineDepthMax proposals in flight at all times, and with a
+	// PipelineDepthMax of one the field has no effect.
+	AdaptiveDepth bool
 }
 
 // DefaultConfig contains reasonable values for a small cluster that resides on the same geography (or "Region"), but
@@ -122,6 +127,7 @@ var DefaultConfig = Configuration{
 	RequestPoolSubmitTimeout:      5 * time.Second,
 	PipelineDepthMax:              1,
 	AdaptiveBatch:                 false,
+	AdaptiveDepth:                 false,
 }
 
 // EffectivePipelineDepth returns the pipeline depth that is actually in effect: PipelineDepthMax,
