@@ -189,12 +189,14 @@ func TestPipelineConfigApply(t *testing.T) {
 	})
 
 	t.Run("valid options are applied", func(t *testing.T) {
-		applied := smartbft.PipelineConfig{PipelineDepthMax: 4, AdaptiveBatch: true}.Apply(config, logger)
+		applied := smartbft.PipelineConfig{PipelineDepthMax: 4, AdaptiveBatch: true, AdaptiveDepth: true}.Apply(config, logger)
 		require.Equal(t, uint64(4), applied.PipelineDepthMax)
 		require.True(t, applied.AdaptiveBatch)
+		require.True(t, applied.AdaptiveDepth)
 
 		applied.PipelineDepthMax = config.PipelineDepthMax
 		applied.AdaptiveBatch = config.AdaptiveBatch
+		applied.AdaptiveDepth = config.AdaptiveDepth
 		require.Equal(t, config, applied)
 	})
 

@@ -351,3 +351,8 @@ Consensus:
   # AdaptiveBatch lets the consensus library adjust the batch size and timeout
   # at runtime.
   AdaptiveBatch: false
+
+  # AdaptiveDepth lets a leader lower the number of proposals in flight while
+  # a follower lags behind, and raise it again once the follower has caught up.
+  # It has no effect with a PipelineDepthMax of 1.
+  AdaptiveDepth: false

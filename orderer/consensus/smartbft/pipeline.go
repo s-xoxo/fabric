@@ -28,6 +28,9 @@ type PipelineConfig struct {
 	PipelineDepthMax uint64
 	// AdaptiveBatch lets the consensus library adjust the batch size and timeout at runtime.
 	AdaptiveBatch bool
+	// AdaptiveDepth lets a leader lower the number of proposals in flight while a follower lags.
+	// It has no effect without a PipelineDepthMax above one.
+	AdaptiveDepth bool
 }
 
 // pipelineConfigOf returns the pipeline options a configuration carries.
@@ -35,6 +38,7 @@ func pipelineConfigOf(config types.Configuration) PipelineConfig {
 	return PipelineConfig{
 		PipelineDepthMax: config.PipelineDepthMax,
 		AdaptiveBatch:    config.AdaptiveBatch,
+		AdaptiveDepth:    config.AdaptiveDepth,
 	}
 }
 
@@ -50,13 +54,15 @@ func (pc PipelineConfig) Apply(config types.Configuration, logger *flogging.Fabr
 	applied := config
 	applied.PipelineDepthMax = pc.PipelineDepthMax
 	applied.AdaptiveBatch = pc.AdaptiveBatch
+	applied.AdaptiveDepth = pc.AdaptiveDepth
 
 	if err := applied.Validate(); err != nil {
 		logger.Warnf("Pipeline options %+v are not valid with the channel configuration and are ignored: %v", pc, err)
 		return config
 	}
 
-	logger.Infof("Pipeline options applied: depth %d, adaptive batch %v", applied.EffectivePipelineDepth(), applied.AdaptiveBatch)
+	logger.Infof("Pipeline options applied: depth %d, adaptive batch %v, adaptive depth %v",
+		applied.EffectivePipelineDepth(), applied.AdaptiveBatch, applied.AdaptiveDepth)
 
 	return applied
 }
