@@ -22,11 +22,20 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// TunerConfig holds the parameters of the adaptive batch control law (Config.AdaptiveBatch).
+// See BatchTunerConfig.
+type TunerConfig = algorithm.TunerConfig
+
 // Consensus submits requests to be total ordered,
 // and delivers to the application proposals by invoking Deliver() on it.
 // The proposals contain batches of requests assembled together by the Assembler.
 type Consensus struct {
-	Config             types.Configuration
+	Config types.Configuration
+	// BatchTunerConfig optionally overrides the adaptive batch control-law parameters that are derived from
+	// Config when Config.AdaptiveBatch is true; its zero fields keep the derived values, and the derived bounds
+	// (maximal count, maximal timeout) are never widened. nil uses the derived values. It is meant for tests and
+	// benchmarks and is ignored when AdaptiveBatch is false.
+	BatchTunerConfig   *TunerConfig
 	Application        bft.Application
 	Assembler          bft.Assembler
 	WAL                bft.WriteAheadLog
@@ -35,15 +44,17 @@ type Consensus struct {
 	Signer             bft.Signer
 	Verifier           bft.Verifier
 	MembershipNotifier bft.MembershipNotifier
-	RequestInspector   bft.RequestInspector
-	Synchronizer       bft.Synchronizer
-	Logger             bft.Logger
-	Metrics            *bft.Metrics
-	Metadata           *protos.ViewMetadata
-	LastProposal       types.Proposal
-	LastSignatures     []types.Signature
-	Scheduler          <-chan time.Time
-	ViewChangerTicker  <-chan time.Time
+	// PipelineBarrier optionally tells which proposals are decided alone when Config.PipelineDepthMax is above one.
+	PipelineBarrier   bft.PipelineBarrier
+	RequestInspector  bft.RequestInspector
+	Synchronizer      bft.Synchronizer
+	Logger            bft.Logger
+	Metrics           *bft.Metrics
+	Metadata          *protos.ViewMetadata
+	LastProposal      types.Proposal
+	LastSignatures    []types.Signature
+	Scheduler         <-chan time.Time
+	ViewChangerTicker <-chan time.Time
 
 	submittedChan chan struct{}
 	inFlight      *algorithm.InFlightData
@@ -64,7 +75,7 @@ type Consensus struct {
 	consensusLock sync.RWMutex
 
 	reconfigChan chan types.Reconfig
-	running      uint64
+	running      atomic.Uint64
 }
 
 func (c *Consensus) Complain(viewNum uint64, stopView bool) {
@@ -99,7 +110,7 @@ func (c *Consensus) Sync() types.SyncResponse {
 
 // GetLeaderID returns the current leader ID or zero if Consensus is not running
 func (c *Consensus) GetLeaderID() uint64 {
-	if atomic.LoadUint64(&c.running) == 0 {
+	if c.running.Load() == 0 {
 		return 0
 	}
 	return c.controller.GetLeaderID()
@@ -131,6 +142,7 @@ func (c *Consensus) Start() error {
 		Entries:          c.WALInitialContent,
 		Logger:           c.Logger,
 		WAL:              c.WAL,
+		Metrics:          c.Metrics.MetricsState,
 	}
 
 	c.checkpoint = &types.Checkpoint{}
@@ -150,16 +162,16 @@ func (c *Consensus) Start() error {
 	c.Pool = algorithm.NewPool(c.Logger, c.RequestInspector, c.controller, opts, c.submittedChan)
 	c.continueCreateComponents()
 
-	c.Logger.Debugf("Application started with view %d, seq %d, and decisions %d", c.Metadata.ViewId, c.Metadata.LatestSequence, c.Metadata.DecisionsInView)
-	view, seq, dec := c.setViewAndSeq(c.Metadata.ViewId, c.Metadata.LatestSequence, c.Metadata.DecisionsInView)
+	c.Logger.Debugf("Application started with view %d, seq %d, and decisions %d", c.Metadata.GetViewId(), c.Metadata.GetLatestSequence(), c.Metadata.GetDecisionsInView())
+	view, seq, dec := c.setViewAndSeq(c.Metadata.GetViewId(), c.Metadata.GetLatestSequence(), c.Metadata.GetDecisionsInView())
 
 	c.waitForEachOther()
 
 	go c.run()
 
-	c.startComponents(view, seq, dec, true)
+	c.startComponents(view, seq, dec, c.Verifier.VerificationSequence(), true)
 
-	atomic.StoreUint64(&c.running, 1)
+	c.running.Store(1)
 
 	return nil
 }
@@ -167,7 +179,7 @@ func (c *Consensus) Start() error {
 func (c *Consensus) run() {
 	defer func() {
 		c.Logger.Infof("Exiting consensus run; ID: %d", c.Config.SelfID)
-		atomic.StoreUint64(&c.running, 0)
+		c.running.Store(0)
 		c.Stop()
 	}()
 
@@ -229,18 +241,29 @@ func (c *Consensus) reconfig(reconfig types.Reconfig) {
 	c.Pool.ChangeOptions(c.controller, opts) // TODO handle reconfiguration of queue size in the pool
 	c.continueCreateComponents()
 
+	// Prune requests that are invalid under the new configuration now, while all components are stopped.
+	// The application may install the new configuration asynchronously, so read the verification sequence
+	// before pruning and start the controller with it; if the sequence changes during or after the prune,
+	// the controller then sees the change and prunes again.
+	verificationSeq := c.Verifier.VerificationSequence()
+	c.Logger.Infof("Pruning the request pool after reconfig with verification sequence %d", verificationSeq)
+	c.Pool.Prune(func(req []byte) error {
+		_, err := c.Verifier.VerifyRequest(req)
+		return err
+	})
+
 	proposal, _ := c.checkpoint.Get()
 	md := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(proposal.Metadata, md); err != nil {
+	if err := proto.Unmarshal(proposal.GetMetadata(), md); err != nil {
 		c.Logger.Panicf("Couldn't unmarshal the checkpoint metadata, error: %v", err)
 	}
-	c.Logger.Debugf("Checkpoint with view %d and seq %d", md.ViewId, md.LatestSequence)
+	c.Logger.Debugf("Checkpoint with view %d and seq %d", md.GetViewId(), md.GetLatestSequence())
 
-	view, seq, dec := c.setViewAndSeq(md.ViewId, md.LatestSequence, md.DecisionsInView)
+	view, seq, dec := c.setViewAndSeq(md.GetViewId(), md.GetLatestSequence(), md.GetDecisionsInView())
 
 	c.waitForEachOther()
 
-	c.startComponents(view, seq, dec, false)
+	c.startComponents(view, seq, dec, verificationSeq, false)
 
 	c.Pool.RestartTimers()
 
@@ -333,7 +356,20 @@ func (c *Consensus) proposalMaker() *algorithm.ProposalMaker {
 		NodesList:          c.nodes,
 		InMsqQSize:         int(c.Config.IncomingMessageBufferSize),
 		ViewSequences:      c.controller.ViewSequences,
+
+		PipelineDepth:            c.Config.EffectivePipelineDepth(),
+		PrePrepareResendInterval: c.prePrepareResendInterval(),
+		Barrier:                  c.PipelineBarrier,
 	}
+}
+
+// prePrepareResendInterval is the heartbeat period, LeaderHeartbeatTimeout / LeaderHeartbeatCount: the leader of a
+// pipelined view resends its open pre-prepares at that pace. It is not a configuration field of its own.
+func (c *Consensus) prePrepareResendInterval() time.Duration {
+	if c.Config.LeaderHeartbeatCount == 0 {
+		return 0
+	}
+	return c.Config.LeaderHeartbeatTimeout / time.Duration(c.Config.LeaderHeartbeatCount)
 }
 
 func (c *Consensus) ValidateConfiguration(nodes []uint64) error {
@@ -393,6 +429,7 @@ func (c *Consensus) createComponents() {
 		Checkpoint:         c.checkpoint,
 		InFlight:           c.inFlight,
 		State:              c.state,
+		PipelineDepth:      c.Config.EffectivePipelineDepth(),
 		// Controller later
 		// RequestsTimer later
 		Ticker:            c.ViewChangerTicker,
@@ -419,6 +456,8 @@ func (c *Consensus) createComponents() {
 		NodesList:          c.nodes,
 		LeaderRotation:     c.Config.LeaderRotation,
 		DecisionsPerLeader: c.Config.DecisionsPerLeader,
+		PipelineDepth:      c.Config.EffectivePipelineDepth(),
+		Barrier:            c.PipelineBarrier,
 		Verifier:           c.Verifier,
 		Logger:             c.Logger,
 		Assembler:          c.Assembler,
@@ -445,11 +484,21 @@ func (c *Consensus) createComponents() {
 }
 
 func (c *Consensus) continueCreateComponents() {
-	batchBuilder := algorithm.NewBatchBuilder(c.Pool, c.submittedChan, c.Config.RequestBatchMaxCount, c.Config.RequestBatchMaxBytes, c.Config.RequestBatchMaxInterval)
+	batchBuilder := algorithm.NewBatchBuilder(c.Pool, c.submittedChan, c.Config.RequestBatchMaxCount, c.Config.RequestBatchMaxBytes, c.Config.RequestBatchMaxInterval, c.Metrics.MetricsBatcher)
 	leaderMonitor := algorithm.NewHeartbeatMonitor(c.Scheduler, c.Logger, c.Config.LeaderHeartbeatTimeout, c.Config.LeaderHeartbeatCount, c.controller, c.numberOfNodes, c.controller, c.controller.ViewSequences, c.Config.NumOfTicksBehindBeforeSyncing)
+	leaderMonitor.PipelineDepth = c.Config.EffectivePipelineDepth()
 	c.controller.RequestPool = c.Pool
 	c.controller.Batcher = batchBuilder
 	c.controller.LeaderMonitor = leaderMonitor
+	if c.Config.AdaptiveBatch {
+		// Every node gets a tuner (its lifetime is the controller's, so a reconfig rebuilds it with the new
+		// configuration); it only acts on the leader-only paths of the controller.
+		tunerConfig := algorithm.TunerConfigFromConfiguration(c.Config)
+		if c.BatchTunerConfig != nil {
+			tunerConfig = tunerConfig.WithOverrides(*c.BatchTunerConfig)
+		}
+		c.controller.BatchTuner = algorithm.NewBatchTuner(tunerConfig, batchBuilder, c.Pool, c.Metrics.MetricsBatcher, c.Logger)
+	}
 
 	c.viewChanger.Controller = c.controller
 	c.viewChanger.Pruner = c.controller
@@ -474,10 +523,10 @@ func (c *Consensus) setViewAndSeq(view, seq, dec uint64) (newView, newSeq, newDe
 	}
 	if viewChange == nil {
 		c.Logger.Debugf("No view change to restore")
-	} else if viewChange.NextView >= view {
+	} else if viewChange.GetNextView() >= view {
 		// Check if the view change has a newer view
-		c.Logger.Debugf("Restoring from view change with view %d", viewChange.NextView)
-		newView = viewChange.NextView
+		c.Logger.Debugf("Restoring from view change with view %d", viewChange.GetNextView())
+		newView = viewChange.GetNextView()
 		restoreChan := make(chan struct{}, 1)
 		restoreChan <- struct{}{}
 		c.viewChanger.Restore = restoreChan
@@ -505,14 +554,14 @@ func (c *Consensus) waitForEachOther() {
 	c.controller.StartedWG = &c.viewChanger.ControllerStartedWG
 }
 
-func (c *Consensus) startComponents(view, seq, dec uint64, configSync bool) {
+func (c *Consensus) startComponents(view, seq, dec, verificationSeq uint64, configSync bool) {
 	// If we delivered to the application proposal with sequence i,
 	// then we are expecting to be proposed a proposal with sequence i+1.
 	c.collector.Start()
 	c.viewChanger.Start(view)
 	if configSync {
-		c.controller.Start(view, seq+1, dec, c.Config.SyncOnStart)
+		c.controller.Start(view, seq+1, dec, verificationSeq, c.Config.SyncOnStart)
 	} else {
-		c.controller.Start(view, seq+1, dec, false)
+		c.controller.Start(view, seq+1, dec, verificationSeq, false)
 	}
 }

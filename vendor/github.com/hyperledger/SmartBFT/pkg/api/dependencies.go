@@ -76,6 +76,40 @@ type MembershipNotifier interface {
 	MembershipChange() bool
 }
 
+// PipelineBarrier tells which proposals must be decided alone when the pipeline depth is above one
+// (Configuration.PipelineDepthMax). It is optional: without it, or with a depth of one, no proposal is a barrier.
+type PipelineBarrier interface {
+	// IsBarrier returns true if delivering the proposal changes how the proposals after it are assembled or
+	// verified, as a proposal that carries a reconfiguration or advances the verification sequence does.
+	// A node processes such a proposal only once every proposal before it was delivered, and processes
+	// nothing after it until it is delivered; a leader proposes nothing after it until then.
+	// The answer must depend on the proposal alone, so that every node gives the same one, and the
+	// method is called from several goroutines.
+	IsBarrier(proposal bft.Proposal) bool
+}
+
+// PipelineAssembler is an optional extension of the Assembler for a pipeline depth above one
+// (Configuration.PipelineDepthMax). With such a depth the leader assembles a proposal while the proposals
+// before it are still in flight, so an assembler that derives a proposal from the last delivered one, as one
+// that chains each proposal to its predecessor does, would derive it from a stale one. An Assembler that
+// implements this interface is given the proposal that precedes the one it assembles instead.
+type PipelineAssembler interface {
+	// AssembleProposalAfter creates a proposal as AssembleProposal does, to be decided right after prev,
+	// which this node proposed in the current view, or carried into it, and may not have delivered yet.
+	// It is called instead of AssembleProposal whenever the current view has such a proposal, delivered or
+	// not; with a depth of one it is never called.
+	AssembleProposalAfter(metadata []byte, requests [][]byte, prev bft.Proposal) bft.Proposal
+}
+
+// PipelineVerifier is the Verifier's counterpart of PipelineAssembler, and optional in the same way.
+type PipelineVerifier interface {
+	// VerifyProposalAfter verifies a proposal as VerifyProposal does, as the one to be decided right after
+	// prev, which this node verified in the current view and has not delivered yet. It is called instead of
+	// VerifyProposal for every proposal but the lowest undelivered one, whose predecessor was delivered;
+	// with a depth of one it is never called.
+	VerifyProposalAfter(proposal, prev bft.Proposal) ([]bft.RequestInfo, error)
+}
+
 // RequestInspector extracts info (i.e. request id and client id) from a given request.
 type RequestInspector interface {
 	// RequestID returns info about the given request.

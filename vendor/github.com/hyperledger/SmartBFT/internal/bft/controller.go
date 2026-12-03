@@ -17,37 +17,37 @@ import (
 )
 
 // Decider delivers the proposal with signatures to the application
-//
-//go:generate mockery -dir . -name Decider -case underscore -output ./mocks/
 type Decider interface {
 	Decide(proposal types.Proposal, signatures []types.Signature, requests []types.RequestInfo)
 }
 
 // FailureDetector initiates a view change when there is a complaint
-//
-//go:generate mockery -dir . -name FailureDetector -case underscore -output ./mocks/
 type FailureDetector interface {
 	Complain(viewNum uint64, stopView bool)
 }
 
 // Batcher batches requests to eventually become a new proposal
-//
-//go:generate mockery -dir . -name Batcher -case underscore -output ./mocks/
 type Batcher interface {
 	NextBatch() [][]byte
 	Close()
 	Closed() bool
 	Reset()
+	// SetBatchParams replaces the parameters the next NextBatch call reads.
+	SetBatchParams(BatchParams)
+	// BatchParams returns the parameters the next NextBatch call will read.
+	BatchParams() BatchParams
 }
 
 // RequestPool is a pool of client's requests
-//
-//go:generate mockery -dir . -name RequestPool -case underscore -output ./mocks/
 type RequestPool interface {
 	Prune(predicate func([]byte) error)
 	Submit(request []byte) error
 	Size() int
 	NextRequests(maxCount int, maxSizeBytes uint64, check bool) (batch [][]byte, full bool)
+	// Reserve marks requests that are part of a proposal in flight, so that NextRequests skips them.
+	Reserve(requests []types.RequestInfo)
+	// UnreserveAll releases every reservation; a view that starts calls it.
+	UnreserveAll()
 	RemoveRequest(request types.RequestInfo) error
 	StopTimers()
 	RestartTimers()
@@ -55,8 +55,6 @@ type RequestPool interface {
 }
 
 // LeaderMonitor monitors the heartbeat from the current leader
-//
-//go:generate mockery -dir . -name LeaderMonitor -case underscore -output ./mocks/
 type LeaderMonitor interface {
 	ChangeRole(role Role, view uint64, leaderID uint64)
 	ProcessMsg(sender uint64, msg *protos.Message)
@@ -76,11 +74,22 @@ type Proposer interface {
 	GetLeaderID() uint64
 	GetMetadata() []byte
 	HandleMessage(sender uint64, m *protos.Message)
+	PipelineView
+}
+
+// PipelineView is what the controller asks a view about its pipeline
+type PipelineView interface {
+	// RestoredCount is how many proposals in flight the view started with (restored from the WAL, or
+	// carried over by a view change); they occupy that many places of the pipeline.
+	RestoredCount() uint64
+	// BarrierRestored tells whether one of those proposals is a barrier (api.PipelineBarrier).
+	BarrierRestored() bool
+	// LastProposal is the last proposal of the view: the last one proposed in it, or before any the highest
+	// of the proposals in flight it started with. nil if it has none.
+	LastProposal() *types.Proposal
 }
 
 // ProposerBuilder builds a new Proposer
-//
-//go:generate mockery -dir . -name ProposerBuilder -case underscore -output ./mocks/
 type ProposerBuilder interface {
 	NewProposer(leader, proposalSequence, viewNum, decisionsInView uint64, quorumSize int) (Proposer, Phase)
 }
@@ -94,27 +103,36 @@ type Controller struct {
 	NodesList          []uint64
 	LeaderRotation     bool
 	DecisionsPerLeader uint64
-	RequestPool        RequestPool
-	Batcher            Batcher
-	LeaderMonitor      LeaderMonitor
-	Verifier           api.Verifier
-	Logger             api.Logger
-	Assembler          api.Assembler
-	Application        api.Application
-	Deliver            api.Application
-	FailureDetector    FailureDetector
-	Synchronizer       api.Synchronizer
-	Signer             api.Signer
-	RequestInspector   api.RequestInspector
-	WAL                api.WriteAheadLog
-	ProposerBuilder    ProposerBuilder
-	Checkpoint         *types.Checkpoint
-	ViewChanger        *ViewChanger
-	Collector          *StateCollector
-	State              State
-	InFlight           *InFlightData
-	MetricsView        *api.MetricsView
-	quorum             int
+	// PipelineDepth is the number of proposals this node may have in flight when it leads, W (0 = 1): the
+	// capacity of the leader token channel. The view enforces the same bound on what it accepts.
+	PipelineDepth uint64
+	// Barrier tells which proposals are barriers (api.PipelineBarrier): with a depth above one the leader
+	// proposes nothing after a barrier until it is delivered. nil means no proposal is a barrier.
+	Barrier     api.PipelineBarrier
+	RequestPool RequestPool
+	Batcher     Batcher
+	// BatchTuner adjusts the Batcher's parameters from what the leader observes (AdaptiveBatch).
+	// nil (the default) leaves the batch parameters unchanged.
+	BatchTuner       *BatchTuner
+	LeaderMonitor    LeaderMonitor
+	Verifier         api.Verifier
+	Logger           api.Logger
+	Assembler        api.Assembler
+	Application      api.Application
+	Deliver          api.Application
+	FailureDetector  FailureDetector
+	Synchronizer     api.Synchronizer
+	Signer           api.Signer
+	RequestInspector api.RequestInspector
+	WAL              api.WriteAheadLog
+	ProposerBuilder  ProposerBuilder
+	Checkpoint       *types.Checkpoint
+	ViewChanger      *ViewChanger
+	Collector        *StateCollector
+	State            State
+	InFlight         *InFlightData
+	MetricsView      *api.MetricsView
+	quorum           int
 
 	currView Proposer
 
@@ -130,10 +148,20 @@ type Controller struct {
 	stopOnce sync.Once
 	stopChan chan struct{}
 
-	syncChan             chan struct{}
-	decisionChan         chan decision
-	deliverChan          chan struct{}
-	leaderToken          chan struct{}
+	syncChan     chan struct{}
+	decisionChan chan decision
+	// leaderToken holds one token per proposal the leader may still put in flight (capacity PipelineDepth).
+	// A token carries the view it was issued for, so that a proposal is never made to a later view with a
+	// token of an earlier one: the view is the generation the token belongs to (R7).
+	leaderToken chan Proposer
+	// barrierView is the view in which this leader has a barrier in flight, nil when it has none. The tokens
+	// the proposer takes meanwhile are parked (counted in parkedTokens) and issued again when the barrier is
+	// delivered, so that len(tokens) + in flight + parked == W. The view makes a mark that outlived its view
+	// harmless: tokens and decisions of another view do not match it, and startView clears it.
+	barrierLock  sync.Mutex
+	barrierView  Proposer
+	parkedTokens uint64
+
 	verificationSequence atomic.Uint64
 
 	controllerDone sync.WaitGroup
@@ -147,21 +175,21 @@ type Controller struct {
 func (c *Controller) blacklist() []uint64 {
 	prop, _ := c.Checkpoint.Get()
 	md := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(prop.Metadata, md); err != nil {
+	if err := proto.Unmarshal(prop.GetMetadata(), md); err != nil {
 		c.Logger.Panicf("Failed unmarshalling metadata: %v", err)
 	}
 
-	return md.BlackList
+	return md.GetBlackList()
 }
 
 func (c *Controller) latestSeq() uint64 {
 	prop, _ := c.Checkpoint.Get()
 	md := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(prop.Metadata, md); err != nil {
+	if err := proto.Unmarshal(prop.GetMetadata(), md); err != nil {
 		c.Logger.Panicf("Failed unmarshalling metadata: %v", err)
 	}
 
-	return md.LatestSequence
+	return md.GetLatestSequence()
 }
 
 func (c *Controller) currentViewStopped() bool {
@@ -170,14 +198,6 @@ func (c *Controller) currentViewStopped() bool {
 	c.currViewLock.RUnlock()
 
 	return view.Stopped()
-}
-
-func (c *Controller) currentViewAbortChan() <-chan struct{} {
-	c.currViewLock.RLock()
-	view := c.currView
-	c.currViewLock.RUnlock()
-
-	return view.AbortChan()
 }
 
 func (c *Controller) currentViewLeader() uint64 {
@@ -282,7 +302,7 @@ func (c *Controller) OnRequestTimeout(request []byte, info types.RequestInfo) {
 	}
 
 	c.Logger.Infof("Request %s timeout expired, forwarding request to leader: %d", info, leaderID)
-	c.Comm.SendTransaction(leaderID, request)
+	c.SendTransaction(leaderID, request)
 }
 
 // OnLeaderFwdRequestTimeout is called when the leader-forward timeout expires, and complains about the leader.
@@ -365,7 +385,7 @@ func (c *Controller) respondToStateTransferRequest(sender uint64) {
 			},
 		},
 	}
-	c.Comm.SendConsensus(sender, msg)
+	c.SendConsensus(sender, msg)
 }
 
 func (c *Controller) convertViewMessageToHeartbeat(m *protos.Message) *protos.Message {
@@ -389,12 +409,30 @@ func (c *Controller) startView(proposalSequence uint64) {
 	c.currView.Start()
 	c.currViewLock.Unlock()
 
+	// Reservations belong to the view that proposed the requests; the requests of proposals the previous
+	// view did not deliver are proposed again by this one.
+	c.RequestPool.UnreserveAll()
+	c.clearBarrier()
+
 	role := Follower
 	leader, _ := c.iAmTheLeader()
 	if leader {
-		if initPhase == COMMITTED || initPhase == ABORT {
+		if c.BatchTuner != nil {
+			// A new view starts from the configured batch parameters: the samples gathered so far belong to
+			// another leader or to a view that was being changed.
+			c.BatchTuner.Reset()
+		}
+		// R1: one token per proposal the view may have in flight, less the proposals it restored, so that
+		// len(tokens) + in flight + restored == W. With a depth of one this is one token when nothing was
+		// restored, none otherwise, as before.
+		restored := min(view.RestoredCount(), c.depth())
+		if tokens := c.depth() - restored; tokens > 0 && c.barrierEnabled() && view.BarrierRestored() {
+			// The view restored a barrier in flight: its tokens wait for the delivery of the barrier.
+			c.Logger.Debugf("Parking %d leader tokens behind the barrier the view restored", tokens)
+			c.parkTokens(view, tokens)
+		} else if tokens > 0 {
 			c.Logger.Debugf("Acquiring leader token when starting view with phase %s", initPhase.String())
-			c.acquireLeaderToken()
+			c.acquireLeaderTokens(view, tokens)
 		} else {
 			c.Logger.Debugf("Not acquiring leader token when starting view with phase %s", initPhase.String())
 		}
@@ -426,12 +464,18 @@ func (c *Controller) changeView(newViewNumber uint64, newProposalSequence uint64
 
 	c.setCurrentViewNumber(newViewNumber)
 	c.setCurrentDecisionsInView(newDecisionsInView)
-	c.Logger.Debugf("Starting view after setting decisions in view to %d", newDecisionsInView)
-	c.startView(newProposalSequence)
-
+	// D1: the view that starts at newProposalSequence knows nothing above it; whatever the previous view had in
+	// flight there was discarded by the view change (or belongs to the aborted instance) and must not be reported
+	// as in flight again. The argument is the new low watermark: on the sync path it is the synced sequence plus
+	// one, after sync() cleared up to the synced sequence, so what remains is at most the entry at the new low.
+	c.InFlight.clearAbove(newProposalSequence)
 	if iAm, _ := c.iAmTheLeader(); iAm {
+		// Reopen the batcher before the view issues its leader tokens: the proposer takes a token as soon as
+		// it is issued, and discards it when the batcher is still closed from the view change.
 		c.Batcher.Reset()
 	}
+	c.Logger.Debugf("Starting view after setting decisions in view to %d", newDecisionsInView)
+	c.startView(newProposalSequence)
 }
 
 func (c *Controller) abortView(view uint64) bool {
@@ -443,9 +487,9 @@ func (c *Controller) abortView(view uint64) bool {
 		return false
 	}
 
-	// Drain the leader token in case we held it,
-	// so we won't start proposing after view change.
-	c.relinquishLeaderToken()
+	// Drain the leader tokens in case we held them,
+	// so we won't start proposing after view change (R3).
+	c.drainLeaderTokens()
 
 	// Kill current view
 	c.Logger.Debugf("Aborting current view with number %d", c.currViewNumber)
@@ -481,18 +525,71 @@ func (c *Controller) ViewChanged(newViewNumber uint64, newProposalSequence uint6
 	c.viewChange <- viewInfo{proposalSeq: newProposalSequence, viewNumber: newViewNumber}
 }
 
-func (c *Controller) propose() {
-	if c.stopped() || c.Batcher.Closed() {
+// proposerLoop proposes a batch for every leader token, to the view the token was issued for.
+func (c *Controller) proposerLoop() {
+	for {
+		var view Proposer
+		select {
+		case <-c.stopChan:
+			return
+		case view = <-c.leaderToken:
+		}
+		c.propose(view)
+	}
+}
+
+// propose proposes the next batch to the given view with the token that was just taken for it. A token
+// of a view that stopped is discarded: the view that starts next issues its own (R7).
+func (c *Controller) propose(view Proposer) {
+	if c.stopped() || c.Batcher.Closed() || view.Stopped() {
 		return
+	}
+	if c.parkBehindBarrier(view) {
+		return // the token is issued again when the barrier in flight is delivered
 	}
 	nextBatch := c.Batcher.NextBatch()
 	if len(nextBatch) == 0 { // no requests in this batch
-		c.acquireLeaderToken() // try again later
+		if c.BatchTuner != nil {
+			c.BatchTuner.OnIdle()
+		}
+		c.acquireLeaderTokens(view, 1) // try again later (R5)
 		return
 	}
-	metadata := c.currView.GetMetadata()
-	proposal := c.Assembler.AssembleProposal(metadata, nextBatch)
-	c.currView.Propose(proposal)
+	if c.BatchTuner != nil {
+		// The parameters NextBatch just used: only this goroutine changes them, right before the token is reacquired.
+		c.BatchTuner.OnBatch(nextBatch, c.Batcher.BatchParams())
+	}
+	if view.Stopped() {
+		// The view stopped while the batch was built; its requests stay in the pool for the next view.
+		return
+	}
+	metadata := view.GetMetadata()
+	proposal := c.assemble(view, metadata, nextBatch)
+	if c.depth() > 1 {
+		// The requests of a proposal in flight are not batched again until it is delivered or the view ends.
+		// Only those the assembler put in the proposal: what it left out of the batch is batched again right
+		// away. With a depth of one the next batch is built after the delivery, which removed them.
+		c.RequestPool.Reserve(c.Verifier.RequestsFromProposal(proposal))
+	}
+	if c.isBarrier(proposal) {
+		// Marked before the proposal is made, so that its decision finds the mark.
+		c.parkTokens(view, 0)
+	}
+	view.Propose(proposal)
+}
+
+// assemble creates the next proposal of the view. With a pipeline depth above one the proposals before it may
+// still be in flight, so an assembler that can be told the proposal it follows (api.PipelineAssembler) is
+// told the last one of the view; once that one is delivered it is what the assembler would have found itself.
+func (c *Controller) assemble(view Proposer, metadata []byte, batch [][]byte) types.Proposal {
+	if c.depth() > 1 {
+		if assembler, ok := c.Assembler.(api.PipelineAssembler); ok {
+			if prev := view.LastProposal(); prev != nil {
+				return assembler.AssembleProposalAfter(metadata, batch, *prev)
+			}
+		}
+	}
+	return c.Assembler.AssembleProposal(metadata, batch)
 }
 
 func (c *Controller) run() {
@@ -514,8 +611,6 @@ func (c *Controller) run() {
 			c.abortView(view)
 		case <-c.stopChan:
 			return
-		case <-c.leaderToken:
-			c.propose()
 		case <-c.syncChan:
 			c.Logger.Debugf("get msg from syncChan")
 			view, seq, dec := c.sync()
@@ -542,27 +637,66 @@ func (c *Controller) decide(d decision) {
 	}
 	c.Logger.Debugf("Node %d delivered proposal", c.ID)
 	c.removeDeliveredFromPool(d)
-	select {
-	case c.deliverChan <- struct{}{}:
-	case <-c.stopChan:
+	// The delivered proposal is no longer in flight; with a single entry in flight this keeps it (see pruneDelivered).
+	c.InFlight.pruneDelivered(proposalSequenceOf(d.proposal))
+	close(d.delivered)
+	if c.stopped() {
+		return
+	}
+
+	c.currViewLock.RLock()
+	currView := c.currView
+	c.currViewLock.RUnlock()
+
+	if d.view != currView {
+		// The view that decided was replaced while the decision was waiting to be delivered,
+		// and the decisions in the view were set when the current view started,
+		// so the decision must not be accounted to the current view.
+		c.Logger.Debugf("Node %d delivered a decision from a view that was replaced, skipping view bookkeeping", c.ID)
+		c.MaybePruneRevokedRequests()
 		return
 	}
 	c.incrementCurrentDecisionsInView()
+
+	if d.view.Stopped() {
+		// The view that decided was aborted but not replaced, so the decision still counts in this view,
+		// in case the view is restarted with the same number after a sync.
+		// However, rotating the leader would restart the aborted view, and an aborted view cannot propose,
+		// so do not rotate and do not acquire the leader token.
+		// Whichever view starts next acquires the leader token in startView if this node leads it.
+		c.Logger.Debugf("Node %d delivered a decision from a view that was aborted, skipping leader rotation", c.ID)
+		c.MaybePruneRevokedRequests()
+		return
+	}
 
 	md := &protos.ViewMetadata{}
 	if err := proto.Unmarshal(d.proposal.Metadata, md); err != nil {
 		c.Logger.Panicf("Failed to unmarshal proposal metadata, error: %v", err)
 	}
 
-	if c.checkIfRotate(md.BlackList) {
+	rotated := false
+	if c.checkIfRotate(md.GetBlackList()) {
 		c.Logger.Debugf("Restarting view to rotate the leader")
-		c.changeView(c.getCurrentViewNumber(), md.LatestSequence+1, c.getCurrentDecisionsInView())
+		c.changeView(c.getCurrentViewNumber(), md.GetLatestSequence()+1, c.getCurrentDecisionsInView())
 		c.Logger.Debugf("Restarting timers in request pool due to leader rotation")
 		c.RequestPool.RestartTimers()
+		rotated = true
 	}
 	c.MaybePruneRevokedRequests()
+	if rotated {
+		// The view that was just started issued the leader tokens of the new leader (R1), so a decision of the
+		// previous view does not return one (R4): with a single token the channel was full and the attempt failed
+		// anyway, with several tokens it would exceed the pipeline depth.
+		return
+	}
 	if iAm, _ := c.iAmTheLeader(); iAm {
-		c.acquireLeaderToken()
+		if c.BatchTuner != nil {
+			// The delivered requests are out of the pool; adjust the parameters the next NextBatch call reads.
+			c.BatchTuner.OnDecision()
+		}
+		// R2: the delivered proposal frees one slot of the pipeline; a delivered barrier also frees the
+		// tokens that were parked behind it.
+		c.acquireLeaderTokens(currView, 1+c.releaseBarrier(d))
 	}
 }
 
@@ -620,9 +754,9 @@ func (c *Controller) sync() (viewNum uint64, seq uint64, decisions uint64) {
 		if err := proto.Unmarshal(latestDecision.Proposal.Metadata, md); err != nil {
 			c.Logger.Panicf("Controller was unable to unmarshal the proposal metadata returned by the Synchronizer")
 		}
-		latestDecisionSeq = md.LatestSequence
-		latestDecisionViewNum = md.ViewId
-		latestDecisionDecisions = md.DecisionsInView
+		latestDecisionSeq = md.GetLatestSequence()
+		latestDecisionViewNum = md.GetViewId()
+		latestDecisionDecisions = md.GetDecisionsInView()
 		latestDecisionMetadata = md
 	}
 
@@ -670,7 +804,7 @@ func (c *Controller) sync() (viewNum uint64, seq uint64, decisions uint64) {
 					},
 				},
 			}
-			if err := c.State.Save(newViewToSave); err != nil {
+			if err := c.State.Save(newViewToSave, false); err != nil {
 				c.Logger.Panicf("Failed to save message to state, error: %v", err)
 			}
 			newViewNum = response.View
@@ -691,6 +825,7 @@ func (c *Controller) sync() (viewNum uint64, seq uint64, decisions uint64) {
 }
 
 func (c *Controller) maybePruneInFlight(syncResultViewMD *protos.ViewMetadata) {
+	// The lowest in-flight proposal; the ones above it are pruned with it when they are stale too.
 	inFlight := c.InFlight.InFlightProposal()
 	if inFlight == nil {
 		c.Logger.Debugf("No in-flight proposal to prune")
@@ -700,19 +835,29 @@ func (c *Controller) maybePruneInFlight(syncResultViewMD *protos.ViewMetadata) {
 	if err := proto.Unmarshal(inFlight.Metadata, inFlightMD); err != nil {
 		c.Logger.Panicf("In-flight proposal was malformed: %v", err)
 	}
-	c.Logger.Debugf("In-flight proposal: view: %d, seq: %d", inFlightMD.ViewId, inFlightMD.LatestSequence)
-	c.Logger.Debugf("Sync result: view: %d, seq: %d", syncResultViewMD.ViewId, syncResultViewMD.LatestSequence)
+	c.Logger.Debugf("In-flight proposal: view: %d, seq: %d", inFlightMD.GetViewId(), inFlightMD.GetLatestSequence())
+	c.Logger.Debugf("Sync result: view: %d, seq: %d", syncResultViewMD.GetViewId(), syncResultViewMD.GetLatestSequence())
 
 	// If in-flight sequence is higher than latest committed sequence then in-flight might still be relevant
-	if syncResultViewMD.LatestSequence < inFlightMD.LatestSequence {
-		c.Logger.Infof("In-flight sequence is %d but latest committed sequence is %d, will not delete in-flight", inFlightMD.LatestSequence, syncResultViewMD.LatestSequence)
+	if syncResultViewMD.GetLatestSequence() < inFlightMD.GetLatestSequence() {
+		c.Logger.Infof("In-flight sequence is %d but latest committed sequence is %d, will not delete in-flight", inFlightMD.GetLatestSequence(), syncResultViewMD.GetLatestSequence())
 		return
 	}
 	// Else we have replicated the in-flight proposal from another node or have committed it in the past,
 	// so we whenever we participate in a view change there will be no need to present this in-flight
-	// as we have corresponding signatures on the proposal.
-	c.Logger.Infof("Synced to sequence %d, deleting in-flight as it is stale", syncResultViewMD.LatestSequence)
-	c.InFlight.clear()
+	// as we have corresponding signatures on the proposal. In-flight proposals above the synced
+	// sequence, if any, may still be relevant and stay.
+	c.Logger.Infof("Synced to sequence %d, deleting in-flight as it is stale", syncResultViewMD.GetLatestSequence())
+	c.InFlight.clearUpTo(syncResultViewMD.GetLatestSequence())
+}
+
+// proposalSequenceOf returns the sequence in the metadata of a proposal that is about to be, or was, delivered.
+func proposalSequenceOf(proposal types.Proposal) uint64 {
+	md := &protos.ViewMetadata{}
+	if err := proto.Unmarshal(proposal.Metadata, md); err != nil {
+		return 0
+	}
+	return md.GetLatestSequence()
 }
 
 func (c *Controller) fetchState() *types.ViewAndSeq {
@@ -756,18 +901,86 @@ func (c *Controller) MaybePruneRevokedRequests() {
 	})
 }
 
-func (c *Controller) acquireLeaderToken() {
-	select {
-	case c.leaderToken <- struct{}{}:
-	default:
-		// No room, seems we're already a leader.
+// depth returns the pipeline depth in effect, PipelineDepth with 0 treated as 1.
+func (c *Controller) depth() uint64 {
+	if c.PipelineDepth == 0 {
+		return 1
+	}
+	return c.PipelineDepth
+}
+
+// acquireLeaderTokens issues up to n leader tokens for the given view. The channel's capacity is the
+// pipeline depth, so a token that does not fit is dropped: the leader already holds as many as it may.
+func (c *Controller) acquireLeaderTokens(view Proposer, n uint64) {
+	for range n {
+		select {
+		case c.leaderToken <- view:
+		default:
+			// No room, seems we're already a leader.
+			return
+		}
 	}
 }
 
-func (c *Controller) relinquishLeaderToken() {
-	select {
-	case <-c.leaderToken:
-	default:
+// barrierEnabled tells whether barriers are in effect: the application tells them apart and the depth is above one.
+func (c *Controller) barrierEnabled() bool {
+	return c.Barrier != nil && c.depth() > 1
+}
+
+func (c *Controller) isBarrier(proposal types.Proposal) bool {
+	return c.barrierEnabled() && c.Barrier.IsBarrier(proposal)
+}
+
+// parkTokens marks that the given view has a barrier in flight and sets n of its tokens aside.
+func (c *Controller) parkTokens(view Proposer, n uint64) {
+	c.barrierLock.Lock()
+	defer c.barrierLock.Unlock()
+	c.barrierView = view
+	c.parkedTokens = n
+}
+
+// parkBehindBarrier sets the token that was just taken for the given view aside if the view has a barrier in flight.
+func (c *Controller) parkBehindBarrier(view Proposer) bool {
+	c.barrierLock.Lock()
+	defer c.barrierLock.Unlock()
+	if c.barrierView == nil || c.barrierView != view {
+		return false
+	}
+	c.parkedTokens++
+	return true
+}
+
+// releaseBarrier returns the number of tokens that were parked behind the barrier of the deciding view if the
+// decision is that barrier, and clears the mark.
+func (c *Controller) releaseBarrier(d decision) uint64 {
+	if !c.isBarrier(d.proposal) {
+		return 0
+	}
+	c.barrierLock.Lock()
+	defer c.barrierLock.Unlock()
+	if c.barrierView == nil || c.barrierView != d.view {
+		return 0
+	}
+	parked := c.parkedTokens
+	c.barrierView, c.parkedTokens = nil, 0
+	return parked
+}
+
+// clearBarrier forgets the barrier of the previous view and the tokens parked behind it.
+func (c *Controller) clearBarrier() {
+	c.barrierLock.Lock()
+	defer c.barrierLock.Unlock()
+	c.barrierView, c.parkedTokens = nil, 0
+}
+
+// drainLeaderTokens takes back every leader token that was not consumed.
+func (c *Controller) drainLeaderTokens() {
+	for {
+		select {
+		case <-c.leaderToken:
+		default:
+			return
+		}
 	}
 }
 
@@ -788,16 +1001,17 @@ func (c *Controller) syncOnStart(startViewNumber uint64, startProposalSequence u
 	return viewNum, seq, decisions
 }
 
-// Start the controller
-func (c *Controller) Start(startViewNumber uint64, startProposalSequence uint64, startDecisionsInView uint64, syncOnStart bool) {
+// Start the controller.
+// The verificationSequence is the one the requests in the pool were last pruned against,
+// so that a later change of the Verifier's sequence prunes the pool again.
+func (c *Controller) Start(startViewNumber uint64, startProposalSequence uint64, startDecisionsInView uint64, verificationSequence uint64, syncOnStart bool) {
 	c.Logger.Debugf("Starting controller with view %d, sequence %d, and decisions %d", startViewNumber, startProposalSequence, startDecisionsInView)
-	c.controllerDone.Add(1)
+	c.controllerDone.Add(2) // run and proposerLoop
 	c.stopOnce = sync.Once{}
 	c.syncChan = make(chan struct{}, 1)
 	c.stopChan = make(chan struct{})
-	c.leaderToken = make(chan struct{}, 1)
+	c.leaderToken = make(chan Proposer, c.depth())
 	c.decisionChan = make(chan decision, 1)
-	c.deliverChan = make(chan struct{})
 	c.viewChange = make(chan viewInfo, 1)
 	c.abortViewChan = make(chan uint64, 1)
 
@@ -805,7 +1019,7 @@ func (c *Controller) Start(startViewNumber uint64, startProposalSequence uint64,
 	c.Logger.Debugf("The number of nodes (N) is %d, F is %d, and the quorum size is %d", c.N, F, Q)
 	c.quorum = Q
 
-	c.verificationSequence.Store(c.Verifier.VerificationSequence())
+	c.verificationSequence.Store(verificationSequence)
 
 	if syncOnStart {
 		startViewNumber, startProposalSequence, startDecisionsInView = c.syncOnStart(startViewNumber, startProposalSequence, startDecisionsInView)
@@ -819,6 +1033,11 @@ func (c *Controller) Start(startViewNumber uint64, startProposalSequence uint64,
 	go func() {
 		defer c.controllerDone.Done()
 		c.run()
+	}()
+
+	go func() {
+		defer c.controllerDone.Done()
+		c.proposerLoop()
 	}()
 
 	c.StartedWG.Done()
@@ -844,14 +1063,10 @@ func (c *Controller) Stop() {
 	c.RequestPool.Close()
 	c.LeaderMonitor.Close()
 
-	// Drain the leader token if we hold it.
-	select {
-	case <-c.leaderToken:
-	default:
-		// Do nothing
-	}
-
 	c.controllerDone.Wait()
+
+	// Drain the leader tokens if we hold any (R6); the proposer loop is gone, so none is taken anymore.
+	c.drainLeaderTokens()
 }
 
 // StopWithPoolPause the controller but only stop the requests pool timers
@@ -861,14 +1076,10 @@ func (c *Controller) StopWithPoolPause() {
 	c.RequestPool.StopTimers()
 	c.LeaderMonitor.Close()
 
-	// Drain the leader token if we hold it.
-	select {
-	case <-c.leaderToken:
-	default:
-		// Do nothing
-	}
-
 	c.controllerDone.Wait()
+
+	// Drain the leader tokens if we hold any (R6); the proposer loop is gone, so none is taken anymore.
+	c.drainLeaderTokens()
 }
 
 func (c *Controller) stopped() bool {
@@ -882,22 +1093,50 @@ func (c *Controller) stopped() bool {
 
 // Decide delivers the decision to the application
 func (c *Controller) Decide(proposal types.Proposal, signatures []types.Signature, requests []types.RequestInfo) {
-	select {
-	case c.decisionChan <- decision{
+	c.currViewLock.RLock()
+	view := c.currView
+	c.currViewLock.RUnlock()
+
+	delivered := make(chan struct{})
+	d := decision{
 		proposal:   proposal,
 		requests:   requests,
 		signatures: signatures,
-	}:
+		view:       view,
+		delivered:  delivered,
+	}
+	select {
+	case c.decisionChan <- d:
 	case <-c.stopChan:
 		// In case we are in the middle of shutting down,
 		// abort deciding.
 		return
+	case <-view.AbortChan():
+		// The controller loop is aborting this view and waits for it to stop. Do
+		// not block the view, or the abort and the decision would wait for each
+		// other, but do not drop the decision either: hand it to the controller
+		// in the background.
+		go c.enqueueDecision(d)
+		return
 	}
 
 	select {
-	case <-c.deliverChan: // wait for the delivery of the decision to the application
+	case <-delivered: // wait for the delivery of the decision to the application
 	case <-c.stopChan: // If we stopped the controller, abort delivery
-	case <-c.currentViewAbortChan(): // If we stopped the view, abort delivery
+	case <-view.AbortChan(): // If we stopped the view, abort delivery
+	}
+}
+
+// enqueueDecision hands a decision to the controller when the view that decided it is
+// already stopping. The decision was accepted by a quorum, so it must not be lost:
+// the controller delivers it once it is no longer busy. If the view changer has
+// already delivered the same proposal, MutuallyExclusiveDeliver skips delivering it
+// again by comparing the checkpoint sequence, so the application does not receive it
+// twice.
+func (c *Controller) enqueueDecision(d decision) {
+	select {
+	case c.decisionChan <- d:
+	case <-c.stopChan:
 	}
 }
 
@@ -918,6 +1157,8 @@ type decision struct {
 	proposal   types.Proposal
 	signatures []types.Signature
 	requests   []types.RequestInfo
+	view       Proposer      // the view that decided
+	delivered  chan struct{} // closed once the decision was delivered to the application
 }
 
 // BroadcastConsensus broadcasts the message and informs the heartbeat monitor if necessary
@@ -927,7 +1168,7 @@ func (c *Controller) BroadcastConsensus(m *protos.Message) {
 		if c.ID == node {
 			continue
 		}
-		c.Comm.SendConsensus(node, m)
+		c.SendConsensus(node, m)
 	}
 
 	if m.GetPrePrepare() != nil || m.GetPrepare() != nil || m.GetCommit() != nil {
@@ -954,9 +1195,9 @@ func (med *MutuallyExclusiveDeliver) Deliver(proposal types.Proposal, signature 
 	// do not proceed to commit the proposal, but instead invoke a sync and update the checkpoint once more
 	// to match the sync result.
 	latest := med.C.latestSeq()
-	if latest != 0 && latest >= pendingProposalMetadata.LatestSequence {
+	if latest != 0 && latest >= pendingProposalMetadata.GetLatestSequence() {
 		med.C.Logger.Infof("Attempted to deliver block %d via view change but meanwhile view change already synced to seq %d, "+
-			"returning result from sync", pendingProposalMetadata.LatestSequence, latest)
+			"returning result from sync", pendingProposalMetadata.GetLatestSequence(), latest)
 		syncResult := med.C.Synchronizer.Sync()
 		med.C.Checkpoint.Set(syncResult.Latest.Proposal, syncResult.Latest.Signatures)
 		return types.Reconfig{
@@ -966,6 +1207,8 @@ func (med *MutuallyExclusiveDeliver) Deliver(proposal types.Proposal, signature 
 		}
 	}
 
+	// view_latency_batch_save measures the Application.Deliver call, i.e. the time the application
+	// takes to commit the decided batch, not the time it takes to persist a record to the WAL.
 	begin := time.Now()
 	result := med.C.Application.Deliver(proposal, signature)
 	med.C.MetricsView.LatencyBatchSave.Observe(time.Since(begin).Seconds())

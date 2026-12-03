@@ -8,6 +8,7 @@ package bft
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,23 +21,17 @@ import (
 )
 
 // ViewController controls the view
-//
-//go:generate mockery -dir . -name ViewController -case underscore -output ./mocks/
 type ViewController interface {
 	ViewChanged(newViewNumber uint64, newProposalSequence uint64)
 	AbortView(view uint64)
 }
 
 // Pruner prunes revoked requests
-//
-//go:generate mockery -dir . -name Pruner -case underscore -output ./mocks/
 type Pruner interface {
 	MaybePruneRevokedRequests()
 }
 
 // RequestsTimer controls requests
-//
-//go:generate mockery -dir . -name RequestsTimer -case underscore -output ./mocks/
 type RequestsTimer interface {
 	StopTimers()
 	RestartTimers()
@@ -46,6 +41,27 @@ type RequestsTimer interface {
 type change struct {
 	view     uint64
 	stopView bool
+}
+
+// inFlightAttempt is one run of the in-flight proposal view, so that the view's
+// completion is signaled to the waiter of that run only.
+type inFlightAttempt struct {
+	decideCh chan struct{}
+	syncCh   chan struct{}
+	viewRef  *View
+}
+
+type inFlightAttemptCallbacks struct {
+	vc      *ViewChanger
+	attempt *inFlightAttempt
+}
+
+func (c *inFlightAttemptCallbacks) Decide(proposal types.Proposal, signatures []types.Signature, requests []types.RequestInfo) {
+	c.vc.decideInFlight(c.attempt, proposal, signatures, requests)
+}
+
+func (c *inFlightAttemptCallbacks) Sync() {
+	c.vc.syncInFlight(c.attempt)
 }
 
 // ViewChanger is responsible for running the view change protocol.
@@ -70,17 +86,18 @@ type ViewChanger struct {
 	Checkpoint *types.Checkpoint
 	InFlight   *InFlightData
 	State      State
+	// PipelineDepth is the number of proposals a view may have in flight, W; 0 is treated as 1. With a depth
+	// above one the view data lists every proposal in flight and the view change recovers a prefix of them.
+	PipelineDepth uint64
 
 	Controller    ViewController
 	RequestsTimer RequestsTimer
 	Pruner        Pruner
 
 	// for the in flight proposal view
-	ViewSequences      *atomic.Value
-	inFlightDecideChan chan struct{}
-	inFlightSyncChan   chan struct{}
-	inFlightView       *View
-	inFlightViewLock   sync.RWMutex
+	ViewSequences    *atomic.Value
+	inFlightView     *View
+	inFlightViewLock sync.RWMutex
 
 	Ticker              <-chan time.Time
 	lastTick            time.Time
@@ -90,6 +107,8 @@ type ViewChanger struct {
 	startViewChangeTime time.Time
 	checkTimeout        bool
 	backOffFactor       uint64
+	syncedForNewView    bool
+	acceptedNewView     bool // whether a new view message was already accepted for currView
 
 	// Runtime
 	MetricsViewChange         *api.MetricsViewChange
@@ -147,9 +166,6 @@ func (v *ViewChanger) Start(startViewNumber uint64) {
 	v.lastResend = v.lastTick
 
 	v.backOffFactor = 1
-
-	v.inFlightDecideChan = make(chan struct{})
-	v.inFlightSyncChan = make(chan struct{})
 
 	go func() {
 		defer v.vcDone.Done()
@@ -272,31 +288,31 @@ func (v *ViewChanger) checkIfTimeout(now time.Time) bool {
 func (v *ViewChanger) processMsg(sender uint64, m *protos.Message) {
 	// viewChange message
 	if vc := m.GetViewChange(); vc != nil {
-		v.Logger.Debugf("Node %d is processing a view change message %v from %d with next view %d", v.SelfID, m, sender, vc.NextView)
-		v.nvs.registerNext(vc.NextView, sender)
+		v.Logger.Debugf("Node %d is processing a view change message %v from %d with next view %d", v.SelfID, m, sender, vc.GetNextView())
+		v.nvs.registerNext(vc.GetNextView(), sender)
 		// check view number
-		if vc.NextView == v.currView+1 { // accept view change only to immediate next view number
+		if vc.GetNextView() == v.currView+1 { // accept view change only to immediate next view number
 			v.viewChangeMsgs.registerVote(sender, m)
 			v.processViewChangeMsg(false)
 			return
 		}
 		if v.nextView == v.currView+1 && // node has already started view change with last view
-			vc.NextView > v.realView &&
-			vc.NextView < v.currView+1 &&
-			v.nvs.sendRecv(vc.NextView, sender) {
+			vc.GetNextView() > v.realView &&
+			vc.GetNextView() < v.currView+1 &&
+			v.nvs.sendRecv(vc.GetNextView(), sender) {
 			// Let's help the lagging nodes.
 			msg := &protos.Message{
 				Content: &protos.Message_ViewChange{
 					ViewChange: &protos.ViewChange{
-						NextView: vc.NextView,
+						NextView: vc.GetNextView(),
 					},
 				},
 			}
 			v.Comm.BroadcastConsensus(msg)
-			v.Logger.Warnf("Node %d got viewChange message %v from %d with view %d, expected view %d, help the lagging nodes", v.SelfID, m, sender, vc.NextView, v.currView+1)
+			v.Logger.Warnf("Node %d got viewChange message %v from %d with view %d, expected view %d, help the lagging nodes", v.SelfID, m, sender, vc.GetNextView(), v.currView+1)
 			return
 		}
-		v.Logger.Warnf("Node %d got viewChange message %v from %d with view %d, expected view %d", v.SelfID, m, sender, vc.NextView, v.currView+1)
+		v.Logger.Warnf("Node %d got viewChange message %v from %d with view %d, expected view %d", v.SelfID, m, sender, vc.GetNextView(), v.currView+1)
 		return
 	}
 
@@ -319,16 +335,33 @@ func (v *ViewChanger) processMsg(sender uint64, m *protos.Message) {
 			v.Logger.Warnf("Node %d got newView message %v from %d, expected sender to be %d the next leader", v.SelfID, MsgToString(m), sender, leader)
 			return
 		}
+		if v.acceptedNewView {
+			v.Logger.Debugf("Node %d got newView message %v from %d, but it is already in view %d, ignoring it", v.SelfID, MsgToString(m), sender, v.currView)
+			return
+		}
 		v.processNewViewMsg(nv)
 	}
 }
 
-// InformNewView tells the view changer to advance to a new view number
+// InformNewView tells the view changer to advance to a new view number.
+// It is called from the controller's run loop after a sync, and so it must not wait for the view changer.
+// If the view changer did not process a previous view yet, the pending view is replaced by the higher of the two,
+// which loses nothing since informNewView ignores views lower than the current one.
+// The pending view is held only in informChan, so concurrent calls are safe as well.
 func (v *ViewChanger) InformNewView(view uint64) {
-	select {
-	case v.informChan <- view:
-	case <-v.stopChan:
-		return
+	for {
+		select {
+		case v.informChan <- view:
+			return
+		case <-v.stopChan:
+			return
+		default:
+		}
+		select {
+		case pending := <-v.informChan:
+			view = max(view, pending)
+		default:
+		}
 	}
 }
 
@@ -349,6 +382,8 @@ func (v *ViewChanger) informNewView(view uint64) {
 	v.viewDataMsgs.clear(v.N)
 	v.checkTimeout = false
 	v.backOffFactor = 1 // reset
+	v.syncedForNewView = false
+	v.acceptedNewView = true // the node is already in this view, so a new view message for it is not needed
 	v.RequestsTimer.RestartTimers()
 }
 
@@ -411,7 +446,7 @@ func (v *ViewChanger) processViewChangeMsg(restore bool) {
 				},
 			},
 		}
-		if err := v.State.Save(msgToSave); err != nil {
+		if err := v.State.Save(msgToSave, false); err != nil {
 			v.Logger.Panicf("Failed to save message to state, error: %v", err)
 		}
 	}
@@ -419,7 +454,9 @@ func (v *ViewChanger) processViewChangeMsg(restore bool) {
 	v.currView = v.nextView
 	v.MetricsViewChange.CurrentView.Set(float64(v.currView))
 	v.viewChangeMsgs.clear(v.N)
-	v.viewDataMsgs.clear(v.N) // clear because currView changed
+	v.viewDataMsgs.clear(v.N)  // clear because currView changed
+	v.syncedForNewView = false // clear because currView changed
+	v.acceptedNewView = false  // clear because currView changed
 	msg := v.prepareViewDataMsg()
 	leader := v.getLeader()
 	if leader == v.SelfID {
@@ -430,10 +467,18 @@ func (v *ViewChanger) processViewChangeMsg(restore bool) {
 	v.Logger.Debugf("Node %d sent view data msg, with next view %d, to the new leader %d", v.SelfID, v.currView, leader)
 }
 
+// depth returns the pipeline depth W in effect: PipelineDepth, with 0 treated as 1.
+func (v *ViewChanger) depth() uint64 {
+	if v.PipelineDepth == 0 {
+		return 1
+	}
+	return v.PipelineDepth
+}
+
 func (v *ViewChanger) prepareViewDataMsg() *protos.Message {
 	lastDecision, lastDecisionSignatures := v.Checkpoint.Get()
-	inFlight := v.getInFlight(lastDecision)
-	prepared := v.InFlight.IsInFlightPrepared()
+	inFlightProposal, prepared := v.InFlight.InFlightProposalAndPrepared()
+	inFlight := v.getInFlight(lastDecision, inFlightProposal)
 	vd := &protos.ViewData{
 		NextView:               v.currView,
 		LastDecision:           lastDecision,
@@ -441,6 +486,16 @@ func (v *ViewChanger) prepareViewDataMsg() *protos.Message {
 		InFlightProposal:       inFlight,
 		InFlightPrepared:       prepared,
 	}
+	if v.depth() > 1 {
+		// Every proposal in flight, contiguous from the sequence after the last decision; the single fields
+		// repeat the first entry so that a receiver can check the two against each other.
+		vd.InFlight = v.getInFlightEntries(lastDecision)
+		vd.InFlightProposal, vd.InFlightPrepared = nil, false
+		if entries := vd.GetInFlight(); len(entries) > 0 {
+			vd.InFlightProposal, vd.InFlightPrepared = entries[0].GetProposal(), entries[0].GetPrepared()
+		}
+	}
+	v.Logger.Debugf("Node %d reports %d proposals in flight in its view data for view %d", v.SelfID, len(vd.GetInFlight()), v.currView)
 	vdBytes := MarshalOrPanic(vd)
 	sig := v.Signer.Sign(vdBytes)
 	msg := &protos.Message{
@@ -455,8 +510,7 @@ func (v *ViewChanger) prepareViewDataMsg() *protos.Message {
 	return msg
 }
 
-func (v *ViewChanger) getInFlight(lastDecision *protos.Proposal) *protos.Proposal {
-	inFlight := v.InFlight.InFlightProposal()
+func (v *ViewChanger) getInFlight(lastDecision *protos.Proposal, inFlight *types.Proposal) *protos.Proposal {
 	if inFlight == nil {
 		v.Logger.Debugf("Node %d's in flight proposal is not set", v.SelfID)
 		return nil
@@ -482,20 +536,55 @@ func (v *ViewChanger) getInFlight(lastDecision *protos.Proposal) *protos.Proposa
 		return proposal // this is the first proposal after genesis
 	}
 	lastDecisionMetadata := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(lastDecision.Metadata, lastDecisionMetadata); err != nil {
+	if err := proto.Unmarshal(lastDecision.GetMetadata(), lastDecisionMetadata); err != nil {
 		v.Logger.Panicf("Node %d is unable to unmarshal its own last decision metadata from checkpoint, err: %v", v.SelfID, err)
 	}
-	if inFlightMetadata.LatestSequence == lastDecisionMetadata.LatestSequence {
-		v.Logger.Debugf("Node %d's in flight proposal and the last decision has the same sequence: %d", v.SelfID, inFlightMetadata.LatestSequence)
+	if inFlightMetadata.GetLatestSequence() == lastDecisionMetadata.GetLatestSequence() {
+		v.Logger.Debugf("Node %d's in flight proposal and the last decision has the same sequence: %d", v.SelfID, inFlightMetadata.GetLatestSequence())
 		return nil // this is not an actual in flight proposal
 	}
-	if inFlightMetadata.LatestSequence+1 == lastDecisionMetadata.LatestSequence && v.committedDuringViewChange != nil &&
-		v.committedDuringViewChange.LatestSequence == lastDecisionMetadata.LatestSequence {
+	if inFlightMetadata.GetLatestSequence()+1 == lastDecisionMetadata.GetLatestSequence() && v.committedDuringViewChange != nil &&
+		v.committedDuringViewChange.GetLatestSequence() == lastDecisionMetadata.GetLatestSequence() {
 		v.Logger.Infof("Node %d's in flight proposal sequence is %d while already committed decision %d, "+
-			"but that is because it committed it during the view change", v.SelfID, inFlightMetadata.LatestSequence, lastDecisionMetadata.LatestSequence)
+			"but that is because it committed it during the view change", v.SelfID, inFlightMetadata.GetLatestSequence(), lastDecisionMetadata.GetLatestSequence())
 		return nil
 	}
 	return proposal
+}
+
+// getInFlightEntries lists the proposals in flight a pipelined node reports: those above the last decision,
+// contiguous from the sequence after it, at most W of them, lowest first. A proposal at or below the last
+// decision was delivered (the checkpoint moved past it, by delivery or by sync) and is not in flight.
+func (v *ViewChanger) getInFlightEntries(lastDecision *protos.Proposal) []*protos.InFlightEntry {
+	var checkpoint uint64
+	if lastDecision != nil && lastDecision.Metadata != nil {
+		md := &protos.ViewMetadata{}
+		if err := proto.Unmarshal(lastDecision.GetMetadata(), md); err != nil {
+			v.Logger.Panicf("Node %d is unable to unmarshal its own last decision metadata from checkpoint, err: %v", v.SelfID, err)
+		}
+		checkpoint = md.GetLatestSequence()
+	}
+	entries := make([]*protos.InFlightEntry, 0, v.depth())
+	next := checkpoint + 1
+	for _, e := range v.InFlight.inFlightEntries() {
+		if e.seq <= checkpoint {
+			continue
+		}
+		if e.seq != next || uint64(len(entries)) == v.depth() {
+			break
+		}
+		entries = append(entries, &protos.InFlightEntry{
+			Proposal: &protos.Proposal{
+				Header:               e.proposal.Header,
+				Metadata:             e.proposal.Metadata,
+				Payload:              e.proposal.Payload,
+				VerificationSequence: uint64(e.proposal.VerificationSequence),
+			},
+			Prepared: e.prepared,
+		})
+		next++
+	}
+	return entries
 }
 
 func (v *ViewChanger) validateViewDataMsg(svd *protos.SignedViewData, sender uint64) bool {
@@ -505,11 +594,11 @@ func (v *ViewChanger) validateViewDataMsg(svd *protos.SignedViewData, sender uin
 	}
 
 	vd := &protos.ViewData{}
-	if err := proto.Unmarshal(svd.RawViewData, vd); err != nil {
+	if err := proto.Unmarshal(svd.GetRawViewData(), vd); err != nil {
 		v.Logger.Errorf("Node %d was unable to unmarshal viewData message from %d, error: %v", v.SelfID, sender, err)
 		return false
 	}
-	if vd.NextView != v.currView { // check that the message is aligned to this view
+	if vd.GetNextView() != v.currView { // check that the message is aligned to this view
 		v.Logger.Warnf("Node %d got %s from %d, but %d is in view %d", v.SelfID, signedViewDataToString(svd), sender, v.SelfID, v.currView)
 		return false
 	}
@@ -522,7 +611,7 @@ func (v *ViewChanger) validateViewDataMsg(svd *protos.SignedViewData, sender uin
 
 	v.Logger.Debugf("Node %d got %s from %d, and it passed the last decision check", v.SelfID, signedViewDataToString(svd), sender)
 
-	if err := ValidateInFlight(vd.InFlightProposal, lastDecisionSequence); err != nil {
+	if err := ValidateInFlightEntries(vd, lastDecisionSequence, v.depth()); err != nil {
 		v.Logger.Warnf("Node %d got %v from %d, but the in flight proposal is invalid, reason: %v", v.SelfID, signedViewDataToString(svd), sender, err)
 		return false
 	}
@@ -534,12 +623,12 @@ func (v *ViewChanger) validateViewDataMsg(svd *protos.SignedViewData, sender uin
 
 func (v *ViewChanger) checkLastDecision(svd *protos.SignedViewData, sender uint64) (valid bool, lastDecisionSequence uint64) {
 	vd := &protos.ViewData{}
-	if err := proto.Unmarshal(svd.RawViewData, vd); err != nil {
+	if err := proto.Unmarshal(svd.GetRawViewData(), vd); err != nil {
 		v.Logger.Errorf("Node %d was unable to unmarshal viewData message from %d, error: %v", v.SelfID, sender, err)
 		return false, 0
 	}
 
-	if vd.LastDecision == nil {
+	if vd.GetLastDecision() == nil {
 		v.Logger.Warnf("Node %d got %s from %d, but the last decision is not set", v.SelfID, signedViewDataToString(svd), sender)
 		return false, 0
 	}
@@ -569,47 +658,47 @@ func (v *ViewChanger) checkLastDecision(svd *protos.SignedViewData, sender uint6
 		return true, 0
 	}
 	lastDecisionMD := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(vd.LastDecision.Metadata, lastDecisionMD); err != nil {
+	if err := proto.Unmarshal(vd.GetLastDecision().GetMetadata(), lastDecisionMD); err != nil {
 		v.Logger.Warnf("Node %d got %s from %d, but was unable to unmarshal last decision metadata, err: %v", v.SelfID, signedViewDataToString(svd), sender, err)
 		return false, 0
 	}
-	if lastDecisionMD.ViewId >= vd.NextView {
-		v.Logger.Warnf("Node %d got %s from %d, but the last decision view %d is greater or equal to requested next view %d", v.SelfID, signedViewDataToString(svd), sender, lastDecisionMD.ViewId, vd.NextView)
+	if lastDecisionMD.GetViewId() >= vd.GetNextView() {
+		v.Logger.Warnf("Node %d got %s from %d, but the last decision view %d is greater or equal to requested next view %d", v.SelfID, signedViewDataToString(svd), sender, lastDecisionMD.GetViewId(), vd.GetNextView())
 		return false, 0
 	}
 
-	v.Logger.Debugf("Node %d got %s from %d, the last decision seq is %d and this node's current sequence is %d", v.SelfID, signedViewDataToString(svd), sender, lastDecisionMD.LatestSequence, mySequence)
+	v.Logger.Debugf("Node %d got %s from %d, the last decision seq is %d and this node's current sequence is %d", v.SelfID, signedViewDataToString(svd), sender, lastDecisionMD.GetLatestSequence(), mySequence)
 
-	if lastDecisionMD.LatestSequence > mySequence+1 { // this is a decision in the future, ignoring since the node might not have the right configuration to validate
-		v.Logger.Debugf("Node %d got %s from %d, but the last decision seq %d is greater than this node's current sequence %d", v.SelfID, signedViewDataToString(svd), sender, lastDecisionMD.LatestSequence, mySequence)
+	if lastDecisionMD.GetLatestSequence() > mySequence+1 { // this is a decision in the future, ignoring since the node might not have the right configuration to validate
+		v.Logger.Debugf("Node %d got %s from %d, but the last decision seq %d is greater than this node's current sequence %d", v.SelfID, signedViewDataToString(svd), sender, lastDecisionMD.GetLatestSequence(), mySequence)
 		return false, 0
 	}
-	if lastDecisionMD.LatestSequence < mySequence { // this is a decision in the past, ignoring since the node might not have the right configuration to validate
-		v.Logger.Debugf("Node %d got %s from %d, but the last decision seq %d is lower than this node's current sequence %d", v.SelfID, signedViewDataToString(svd), sender, lastDecisionMD.LatestSequence, mySequence)
+	if lastDecisionMD.GetLatestSequence() < mySequence { // this is a decision in the past, ignoring since the node might not have the right configuration to validate
+		v.Logger.Debugf("Node %d got %s from %d, but the last decision seq %d is lower than this node's current sequence %d", v.SelfID, signedViewDataToString(svd), sender, lastDecisionMD.GetLatestSequence(), mySequence)
 		return false, 0
 	}
 
-	if lastDecisionMD.LatestSequence == mySequence { // just make sure that we have the same last decision, can't verify the signatures of this last decision since this might have been a reconfiguration
+	if lastDecisionMD.GetLatestSequence() == mySequence { // just make sure that we have the same last decision, can't verify the signatures of this last decision since this might have been a reconfiguration
 		// the signature on this message can be verified
-		if svd.Signer != sender {
-			v.Logger.Warnf("Node %d got %s from %d, but signer %d is not the sender %d", v.SelfID, signedViewDataToString(svd), sender, svd.Signer, sender)
+		if svd.GetSigner() != sender {
+			v.Logger.Warnf("Node %d got %s from %d, but signer %d is not the sender %d", v.SelfID, signedViewDataToString(svd), sender, svd.GetSigner(), sender)
 			return false, 0
 		}
-		if err := v.Verifier.VerifySignature(types.Signature{ID: svd.Signer, Value: svd.Signature, Msg: svd.RawViewData}); err != nil {
+		if err := v.Verifier.VerifySignature(types.Signature{ID: svd.GetSigner(), Value: svd.GetSignature(), Msg: svd.GetRawViewData()}); err != nil {
 			v.Logger.Warnf("Node %d got %s from %d, but signature is invalid, error: %v", v.SelfID, signedViewDataToString(svd), sender, err)
 			return false, 0
 		}
 
 		// compare the last decision itself
-		if !proto.Equal(vd.LastDecision, myLastDecision) {
+		if !proto.Equal(vd.GetLastDecision(), myLastDecision) {
 			v.Logger.Warnf("Node %d got %s from %d, they are at the same sequence but the last decisions are not equal", v.SelfID, signedViewDataToString(svd), sender)
 			return false, 0
 		}
 
-		return true, lastDecisionMD.LatestSequence
+		return true, lastDecisionMD.GetLatestSequence()
 	}
 
-	if lastDecisionMD.LatestSequence != mySequence+1 {
+	if lastDecisionMD.GetLatestSequence() != mySequence+1 {
 		v.Logger.Warnf("Node %d got %s from %d, the last decision sequence is not equal to this node's sequence + 1", v.SelfID, signedViewDataToString(svd), sender)
 		return false, 0
 	}
@@ -623,17 +712,17 @@ func (v *ViewChanger) checkLastDecision(svd *protos.SignedViewData, sender uint6
 	}
 
 	proposal := types.Proposal{
-		Header:               vd.LastDecision.Header,
-		Metadata:             vd.LastDecision.Metadata,
-		Payload:              vd.LastDecision.Payload,
-		VerificationSequence: int64(vd.LastDecision.VerificationSequence),
+		Header:               vd.GetLastDecision().GetHeader(),
+		Metadata:             vd.GetLastDecision().GetMetadata(),
+		Payload:              vd.GetLastDecision().GetPayload(),
+		VerificationSequence: int64(vd.GetLastDecision().GetVerificationSequence()),
 	}
-	signatures := make([]types.Signature, 0, len(vd.LastDecisionSignatures))
-	for _, sig := range vd.LastDecisionSignatures {
+	signatures := make([]types.Signature, 0, len(vd.GetLastDecisionSignatures()))
+	for _, sig := range vd.GetLastDecisionSignatures() {
 		signature := types.Signature{
-			ID:    sig.Signer,
-			Value: sig.Value,
-			Msg:   sig.Msg,
+			ID:    sig.GetSigner(),
+			Value: sig.GetValue(),
+			Msg:   sig.GetMsg(),
 		}
 		signatures = append(signatures, signature)
 	}
@@ -653,16 +742,16 @@ func (v *ViewChanger) checkLastDecision(svd *protos.SignedViewData, sender uint6
 	default:
 	}
 
-	if svd.Signer != sender {
-		v.Logger.Warnf("Node %d got %s from %d, but signer %d is not the sender %d", v.SelfID, signedViewDataToString(svd), sender, svd.Signer, sender)
+	if svd.GetSigner() != sender {
+		v.Logger.Warnf("Node %d got %s from %d, but signer %d is not the sender %d", v.SelfID, signedViewDataToString(svd), sender, svd.GetSigner(), sender)
 		return false, 0
 	}
-	if err = v.Verifier.VerifySignature(types.Signature{ID: svd.Signer, Value: svd.Signature, Msg: svd.RawViewData}); err != nil {
+	if err = v.Verifier.VerifySignature(types.Signature{ID: svd.GetSigner(), Value: svd.GetSignature(), Msg: svd.GetRawViewData()}); err != nil {
 		v.Logger.Warnf("Node %d got %s from %d, but signature is invalid, error: %v", v.SelfID, signedViewDataToString(svd), sender, err)
 		return false, 0
 	}
 
-	return true, lastDecisionMD.LatestSequence
+	return true, lastDecisionMD.GetLatestSequence()
 }
 
 func (v *ViewChanger) extractCurrentSequence() (uint64, *protos.Proposal) {
@@ -671,15 +760,15 @@ func (v *ViewChanger) extractCurrentSequence() (uint64, *protos.Proposal) {
 	if myLastDesicion.Metadata == nil {
 		return 0, myLastDesicion
 	}
-	if err := proto.Unmarshal(myLastDesicion.Metadata, myMetadata); err != nil {
+	if err := proto.Unmarshal(myLastDesicion.GetMetadata(), myMetadata); err != nil {
 		v.Logger.Panicf("Node %d is unable to unmarshal its own last decision metadata from checkpoint, err: %v", v.SelfID, err)
 	}
-	return myMetadata.LatestSequence, myLastDesicion
+	return myMetadata.GetLatestSequence(), myLastDesicion
 }
 
 // ValidateLastDecision validates the given decision, and returns its sequence when valid
 func ValidateLastDecision(vd *protos.ViewData, quorum int, n uint64, verifier api.Verifier) (lastSequence uint64, err error) {
-	if vd.LastDecision == nil {
+	if vd.GetLastDecision() == nil {
 		return 0, errors.New("the last decision is not set")
 	}
 	if vd.LastDecision.Metadata == nil {
@@ -687,33 +776,33 @@ func ValidateLastDecision(vd *protos.ViewData, quorum int, n uint64, verifier ap
 		return 0, nil
 	}
 	md := &protos.ViewMetadata{}
-	if err = proto.Unmarshal(vd.LastDecision.Metadata, md); err != nil {
+	if err = proto.Unmarshal(vd.GetLastDecision().GetMetadata(), md); err != nil {
 		return 0, fmt.Errorf("unable to unmarshal last decision metadata, err: %w", err)
 	}
-	if md.ViewId >= vd.NextView {
-		return 0, fmt.Errorf("last decision view %d is greater or equal to requested next view %d", md.ViewId, vd.NextView)
+	if md.GetViewId() >= vd.GetNextView() {
+		return 0, fmt.Errorf("last decision view %d is greater or equal to requested next view %d", md.GetViewId(), vd.GetNextView())
 	}
-	numSigs := len(vd.LastDecisionSignatures)
+	numSigs := len(vd.GetLastDecisionSignatures())
 	if numSigs < quorum {
 		return 0, fmt.Errorf("there are only %d last decision signatures", numSigs)
 	}
 	nodesMap := make(map[uint64]struct{}, n)
 	validSig := 0
-	for _, sig := range vd.LastDecisionSignatures {
-		if _, exist := nodesMap[sig.Signer]; exist {
+	for _, sig := range vd.GetLastDecisionSignatures() {
+		if _, exist := nodesMap[sig.GetSigner()]; exist {
 			continue // seen signature from this node already
 		}
-		nodesMap[sig.Signer] = struct{}{}
+		nodesMap[sig.GetSigner()] = struct{}{}
 		signature := types.Signature{
-			ID:    sig.Signer,
-			Value: sig.Value,
-			Msg:   sig.Msg,
+			ID:    sig.GetSigner(),
+			Value: sig.GetValue(),
+			Msg:   sig.GetMsg(),
 		}
 		proposal := types.Proposal{
-			Header:               vd.LastDecision.Header,
-			Payload:              vd.LastDecision.Payload,
-			Metadata:             vd.LastDecision.Metadata,
-			VerificationSequence: int64(vd.LastDecision.VerificationSequence),
+			Header:               vd.GetLastDecision().GetHeader(),
+			Payload:              vd.GetLastDecision().GetPayload(),
+			Metadata:             vd.GetLastDecision().GetMetadata(),
+			VerificationSequence: int64(vd.GetLastDecision().GetVerificationSequence()),
 		}
 		if _, err = verifier.VerifyConsenterSig(signature, proposal); err != nil {
 			return 0, fmt.Errorf("last decision signature is invalid, error: %w", err)
@@ -723,7 +812,47 @@ func ValidateLastDecision(vd *protos.ViewData, quorum int, n uint64, verifier ap
 	if validSig < quorum {
 		return 0, fmt.Errorf("there are only %d valid last decision signatures", validSig)
 	}
-	return md.LatestSequence, nil
+	return md.GetLatestSequence(), nil
+}
+
+// ValidateInFlightEntries validates what a view data reports as in flight, for a node running with the given
+// pipeline depth. Without a pipeline the single in-flight proposal is validated as it always was, and a view data
+// that carries the pipelined list is refused; with a pipeline the list must be contiguous from the sequence after
+// the last decision, at most depth long, and its first entry must be what the single fields repeat, and a view data
+// that carries a single proposal without the list is refused. Nodes of a cluster must run with the same depth.
+func ValidateInFlightEntries(vd *protos.ViewData, lastSequence uint64, depth uint64) error {
+	entries := vd.GetInFlight()
+	if depth <= 1 {
+		if len(entries) > 0 {
+			return fmt.Errorf("the view data lists %d proposals in flight of a pipelined node, but this node runs without a pipeline", len(entries))
+		}
+		return ValidateInFlight(vd.GetInFlightProposal(), lastSequence)
+	}
+	if len(entries) == 0 {
+		if vd.GetInFlightProposal() != nil {
+			return errors.New("the view data carries a single in flight proposal without the pipelined list: its sender runs without a pipeline")
+		}
+		return nil
+	}
+	if uint64(len(entries)) > depth {
+		return fmt.Errorf("the view data lists %d proposals in flight while the pipeline depth is %d", len(entries), depth)
+	}
+	for i, entry := range entries {
+		if entry.GetProposal() == nil || entry.GetProposal().GetMetadata() == nil {
+			return fmt.Errorf("in flight entry %d has no proposal metadata", i)
+		}
+		md := &protos.ViewMetadata{}
+		if err := proto.Unmarshal(entry.GetProposal().GetMetadata(), md); err != nil {
+			return fmt.Errorf("unable to unmarshal the metadata of in flight entry %d, err: %w", i, err)
+		}
+		if expected := lastSequence + 1 + uint64(i); md.GetLatestSequence() != expected {
+			return fmt.Errorf("in flight entry %d has sequence %d while %d is expected after the last decision sequence %d", i, md.GetLatestSequence(), expected, lastSequence)
+		}
+	}
+	if !proto.Equal(entries[0].GetProposal(), vd.GetInFlightProposal()) || entries[0].GetPrepared() != vd.GetInFlightPrepared() {
+		return errors.New("the first in flight entry differs from the single in flight proposal fields")
+	}
+	return nil
 }
 
 // ValidateInFlight validates the given in-flight proposal
@@ -735,11 +864,11 @@ func ValidateInFlight(inFlightProposal *protos.Proposal, lastSequence uint64) er
 		return errors.New("in flight proposal metadata is nil")
 	}
 	inFlightMetadata := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(inFlightProposal.Metadata, inFlightMetadata); err != nil {
+	if err := proto.Unmarshal(inFlightProposal.GetMetadata(), inFlightMetadata); err != nil {
 		return fmt.Errorf("unable to unmarshal the in flight proposal metadata, err: %w", err)
 	}
-	if inFlightMetadata.LatestSequence != lastSequence+1 {
-		return fmt.Errorf("the in flight proposal sequence is %d while the last decision sequence is %d", inFlightMetadata.LatestSequence, lastSequence)
+	if inFlightMetadata.GetLatestSequence() != lastSequence+1 {
+		return fmt.Errorf("the in flight proposal sequence is %d while the last decision sequence is %d", inFlightMetadata.GetLatestSequence(), lastSequence)
 	}
 	return nil
 }
@@ -749,7 +878,7 @@ func (v *ViewChanger) processViewDataMsg() {
 		return // need enough (quorum) data to continue
 	}
 	v.Logger.Debugf("Node %d got a quorum of viewData messages", v.SelfID)
-	ok, _, _, err := CheckInFlight(v.getViewDataMessages(), v.f, v.quorum, v.N, v.Verifier)
+	ok, _, err := CheckInFlightPrefix(v.getViewDataMessages(), v.f, v.quorum, v.depth())
 	if err != nil {
 		v.Logger.Panicf("Node %d checked the in flight and it got an error: %v", v.SelfID, err)
 	}
@@ -784,16 +913,19 @@ func (v *ViewChanger) processViewDataMsg() {
 	v.Logger.Debugf("Node %d sent a new view msg", v.SelfID)
 }
 
-// returns view data messages included in votes
-func (v *ViewChanger) getViewDataMessages() []*protos.ViewData {
-	var messages []*protos.ViewData
+// returns view data messages included in votes, keyed by the ID of the node that sent them,
+// so that a single node is counted at most once
+func (v *ViewChanger) getViewDataMessages() map[uint64]*protos.ViewData {
+	messages := make(map[uint64]*protos.ViewData)
 	for range len(v.viewDataMsgs.votes) {
 		vt := <-v.viewDataMsgs.votes
 		vd := &protos.ViewData{}
-		if err := proto.Unmarshal(vt.GetViewData().RawViewData, vd); err != nil {
+		if err := proto.Unmarshal(vt.GetViewData().GetRawViewData(), vd); err != nil {
 			v.Logger.Panicf("Node %d was unable to unmarshal viewData message, error: %v", v.SelfID, err)
 		}
-		messages = append(messages, vd)
+		if _, exist := messages[vt.sender]; !exist {
+			messages[vt.sender] = vd
+		}
 		v.viewDataMsgs.votes <- vt
 	}
 	return messages
@@ -805,154 +937,190 @@ type possibleProposal struct {
 	noArgument  int
 }
 
-type proposalAndMetadata struct {
-	proposal *protos.Proposal
-	metadata *protos.ViewMetadata
-}
-
 // CheckInFlight checks if there is an in-flight proposal that needs to be decided on (because a node might decided on it already)
-func CheckInFlight(messages []*protos.ViewData, f int, quorum int, n uint64, verifier api.Verifier) (ok, noInFlight bool, inFlightProposal *protos.Proposal, err error) {
-	expectedSequence := maxLastDecisionSequence(messages) + 1
-	possibleProposals := make([]*possibleProposal, 0)
-	proposalsAndMetadata := make([]*proposalAndMetadata, 0)
-	noInFlightCount := 0
-	for _, vd := range messages {
-		if vd.InFlightProposal == nil { // there is no in flight proposal here
-			noInFlightCount++
-			proposalsAndMetadata = append(proposalsAndMetadata, &proposalAndMetadata{nil, nil})
-			continue
-		}
-
-		if vd.InFlightProposal.Metadata == nil { // should have been validated earlier
-			return false, false, nil, errors.New("node has a view data message where the in flight proposal metadata is nil")
-		}
-
-		inFlightMetadata := &protos.ViewMetadata{}
-		if err = proto.Unmarshal(vd.InFlightProposal.Metadata, inFlightMetadata); err != nil { // should have been validated earlier
-			return false, false, nil, fmt.Errorf("node was unable to unmarshal the in flight proposal metadata, error: %w", err)
-		}
-
-		proposalsAndMetadata = append(proposalsAndMetadata, &proposalAndMetadata{vd.InFlightProposal, inFlightMetadata})
-
-		if inFlightMetadata.LatestSequence != expectedSequence { // the in flight proposal sequence is not as expected
-			noInFlightCount++
-			continue
-		}
-
-		// now the in flight proposal is with the expected sequence
-		// find possible proposals
-
-		if !vd.InFlightPrepared { // no prepared so isn't a possible proposal
-			noInFlightCount++
-			continue
-		}
-
-		// this proposal is prepared and so it is possible
-		alreadyExists := false
-		for _, p := range possibleProposals {
-			if proto.Equal(p.proposal, vd.InFlightProposal) {
-				alreadyExists = true
-				break
-			}
-		}
-		if !alreadyExists {
-			// this is not a proposal we have seen before
-			possibleProposals = append(possibleProposals, &possibleProposal{proposal: vd.InFlightProposal})
-		}
+// messages maps the ID of the node that sent the view data to the view data itself, so that every node is counted at most once.
+// It is the sequential case of CheckInFlightPrefix: at most one proposal, the one with sequence maxLastDecision+1.
+func CheckInFlight(messages map[uint64]*protos.ViewData, f int, quorum int, _ uint64, _ api.Verifier) (ok, noInFlight bool, inFlightProposal *protos.Proposal, err error) {
+	ok, prefix, err := CheckInFlightPrefix(messages, f, quorum, 1)
+	if err != nil || !ok {
+		return false, false, nil, err
 	}
-
-	// fill out info on all possible proposals
-	for _, prop := range proposalsAndMetadata {
-		for _, possible := range possibleProposals {
-			if prop.proposal == nil {
-				possible.noArgument++
-				continue
-			}
-
-			if prop.metadata.LatestSequence != expectedSequence {
-				possible.noArgument++
-				continue
-			}
-
-			if proto.Equal(prop.proposal, possible.proposal) {
-				possible.noArgument++
-				possible.preprepared++
-			}
-		}
-	}
-
-	// see if there is an in flight proposal that is agreed on
-	agreed := -1
-	for i, possible := range possibleProposals {
-		if possible.preprepared < f+1 { // condition A2 doesn't hold
-			continue
-		}
-		if possible.noArgument < quorum { // condition A1 doesn't hold
-			continue
-		}
-		agreed = i
-		break
-	}
-
-	// condition A holds
-	if agreed != -1 {
-		return true, false, possibleProposals[agreed].proposal, nil
-	}
-
-	// condition B holds
-	if noInFlightCount >= quorum { // there is a quorum of messages that support that there is no prepared in flight proposal
+	if len(prefix) == 0 {
 		return true, true, nil, nil
 	}
+	return true, false, prefix[0], nil
+}
 
-	return false, false, nil, nil
+// inFlightEntryAt returns what a view data reports for the given sequence: the proposal and whether it was
+// prepared, or present == false when it reports nothing for that sequence. A pipelined view data is read from
+// its list, a sequential one from its single fields; a proposal of another sequence counts as nothing, as it
+// always did.
+func inFlightEntryAt(vd *protos.ViewData, seq uint64) (proposal *protos.Proposal, prepared, present bool, err error) {
+	candidates := vd.GetInFlight()
+	if len(candidates) == 0 && vd.GetInFlightProposal() != nil {
+		candidates = []*protos.InFlightEntry{{Proposal: vd.GetInFlightProposal(), Prepared: vd.GetInFlightPrepared()}}
+	}
+	for _, entry := range candidates {
+		if entry.GetProposal().GetMetadata() == nil { // should have been validated earlier
+			return nil, false, false, errors.New("node has a view data message where the in flight proposal metadata is nil")
+		}
+		md := &protos.ViewMetadata{}
+		if err := proto.Unmarshal(entry.GetProposal().GetMetadata(), md); err != nil { // should have been validated earlier
+			return nil, false, false, fmt.Errorf("node was unable to unmarshal the in flight proposal metadata, error: %w", err)
+		}
+		if md.GetLatestSequence() == seq {
+			return entry.GetProposal(), entry.GetPrepared(), true, nil
+		}
+	}
+	return nil, false, false, nil
+}
+
+// CheckInFlightPrefix decides, from a quorum of view data messages, which proposals the new view starts by
+// committing: for every sequence after the highest last decision reported, in order, it applies the conditions
+// the single in-flight check always applied to that one sequence.
+//
+//   - A: some prepared proposal p of that sequence is reported by at least f+1 nodes (A2) and no other proposal
+//     of that sequence by more than N-quorum nodes (A1: at least quorum report p or nothing). Then p is kept:
+//     a node that delivered it would have left at least f+1 honest nodes reporting it prepared, so A2 is
+//     necessary for a delivered value (S1), and A2 keeps f byzantine nodes from forcing a value (liveness).
+//   - B: at least quorum nodes report nothing prepared for that sequence. Then nothing was committed there:
+//     had f+1 honest nodes prepared a value, at most 2f could report nothing (S2). The prefix ends here and the
+//     sequences above it are discarded (D1): with delivery in order, nothing above an uncommitted sequence was
+//     delivered either.
+//   - neither: the view data does not decide the sequence; ok is false and the view change is retried (S3).
+//
+// The prefix is contiguous from maxLastDecision+1 and at most depth long. With depth 1 this is the single check.
+func CheckInFlightPrefix(messages map[uint64]*protos.ViewData, f int, quorum int, depth uint64) (ok bool, prefix []*protos.Proposal, err error) {
+	if depth == 0 {
+		depth = 1
+	}
+	base := maxLastDecisionSequence(messages)
+	for seq := base + 1; seq <= base+depth; seq++ {
+		type reported struct {
+			proposal *protos.Proposal
+			prepared bool
+			present  bool
+		}
+		reports := make([]reported, 0, len(messages))
+		possibleProposals := make([]*possibleProposal, 0)
+		noInFlightCount := 0
+		for _, vd := range messages {
+			proposal, prepared, present, err := inFlightEntryAt(vd, seq)
+			if err != nil {
+				return false, nil, err
+			}
+			reports = append(reports, reported{proposal, prepared, present})
+			if !present || !prepared { // nothing here, or not prepared, so no possible proposal
+				noInFlightCount++
+				continue
+			}
+			alreadyExists := false
+			for _, p := range possibleProposals {
+				if proto.Equal(p.proposal, proposal) {
+					alreadyExists = true
+					break
+				}
+			}
+			if !alreadyExists {
+				possibleProposals = append(possibleProposals, &possibleProposal{proposal: proposal})
+			}
+		}
+
+		for _, r := range reports {
+			for _, possible := range possibleProposals {
+				if !r.present {
+					possible.noArgument++
+					continue
+				}
+				if proto.Equal(r.proposal, possible.proposal) {
+					possible.noArgument++
+					possible.preprepared++
+				}
+			}
+		}
+
+		var agreed *possibleProposal
+		for _, possible := range possibleProposals {
+			if possible.preprepared < f+1 { // condition A2 doesn't hold
+				continue
+			}
+			if possible.noArgument < quorum { // condition A1 doesn't hold
+				continue
+			}
+			agreed = possible
+			break
+		}
+		if agreed != nil { // condition A holds: the sequence is kept with this proposal
+			prefix = append(prefix, agreed.proposal)
+			continue
+		}
+		if noInFlightCount >= quorum { // condition B holds: nothing was committed here nor above
+			return true, prefix, nil
+		}
+		return false, nil, nil
+	}
+	// Every sequence a node may have had in flight is in the prefix.
+	return true, prefix, nil
 }
 
 // returns the highest sequence of a last decision within the given view data messages
-func maxLastDecisionSequence(messages []*protos.ViewData) uint64 {
+func maxLastDecisionSequence(messages map[uint64]*protos.ViewData) uint64 {
 	max := uint64(0)
 	for _, vd := range messages {
-		if vd.LastDecision == nil {
+		if vd.GetLastDecision() == nil {
 			panic("The last decision is not set")
 		}
 		if vd.LastDecision.Metadata == nil { // this is a genesis proposal
 			continue
 		}
 		md := &protos.ViewMetadata{}
-		if err := proto.Unmarshal(vd.LastDecision.Metadata, md); err != nil {
+		if err := proto.Unmarshal(vd.GetLastDecision().GetMetadata(), md); err != nil {
 			panic(fmt.Sprintf("Unable to unmarshal the last decision metadata, err: %v", err))
 		}
-		if md.LatestSequence > max {
-			max = md.LatestSequence
+		if md.GetLatestSequence() > max {
+			max = md.GetLatestSequence()
 		}
 	}
 	return max
 }
 
-func (v *ViewChanger) validateNewViewMsg(msg *protos.NewView) (valid bool, sync bool, deliver bool) {
+// validateNewViewMsg validates a newView message and returns, in addition to its verdict,
+// the view data it authenticated, keyed by the ID of the node that signed it.
+// Only authenticated view data is counted when deciding on an in flight proposal.
+func (v *ViewChanger) validateNewViewMsg(msg *protos.NewView) (valid bool, sync bool, deliver bool, authenticated map[uint64]*protos.ViewData) {
 	signed := msg.GetSignedViewData()
-	nodesMap := make(map[uint64]struct{}, v.N)
-	validViewDataMsgs := 0
+	authenticated = make(map[uint64]*protos.ViewData, v.N)
+	seenSigners := make(map[uint64]struct{}, v.N)
 	mySequence, myLastDecision := v.extractCurrentSequence()
 	for _, svd := range signed {
-		if _, exist := nodesMap[svd.Signer]; exist {
-			continue // seen data from this node already
+		if _, exist := seenSigners[svd.GetSigner()]; exist {
+			// an honest leader never includes the same signer twice
+			v.Logger.Warnf("Node %d is processing newView message, but %s is included more than once", v.SelfID, signedViewDataToString(svd))
+			return false, false, false, nil
 		}
-		nodesMap[svd.Signer] = struct{}{}
+		seenSigners[svd.GetSigner()] = struct{}{}
+
+		if !slices.Contains(v.NodesList, svd.GetSigner()) {
+			// the signer is not authenticated, hence its view data is not counted,
+			// but the rest of the view data might still be
+			v.Logger.Warnf("Node %d is processing newView message, but the signer of %s is not a member of the cluster, ignoring it", v.SelfID, signedViewDataToString(svd))
+			continue
+		}
 
 		vd := &protos.ViewData{}
-		if err := proto.Unmarshal(svd.RawViewData, vd); err != nil {
+		if err := proto.Unmarshal(svd.GetRawViewData(), vd); err != nil {
 			v.Logger.Errorf("Node %d was unable to unmarshal viewData from the newView message, error: %v", v.SelfID, err)
-			return false, false, false
+			return false, false, false, nil
 		}
 
-		if vd.NextView != v.currView {
-			v.Logger.Warnf("Node %d is processing newView message, but nextView of %s is %d, while the currView is %d", v.SelfID, signedViewDataToString(svd), vd.NextView, v.currView)
-			return false, false, false
+		if vd.GetNextView() != v.currView {
+			v.Logger.Warnf("Node %d is processing newView message, but nextView of %s is %d, while the currView is %d", v.SelfID, signedViewDataToString(svd), vd.GetNextView(), v.currView)
+			return false, false, false, nil
 		}
 
-		if vd.LastDecision == nil {
+		if vd.GetLastDecision() == nil {
 			v.Logger.Warnf("Node %d is processing newView message, but the last decision of %s is not set", v.SelfID, signedViewDataToString(svd))
-			return false, false, false
+			return false, false, false, nil
 		}
 
 		// Begin to check the last decision within the view data message.
@@ -968,99 +1136,101 @@ func (v *ViewChanger) validateNewViewMsg(msg *protos.NewView) (valid bool, sync 
 		//
 		// Lastly, this node is behind by one sequence, and so it validates the decision and delivers it.
 		// Only after delivery the message signature is verified, again since this decision might have been a reconfig.
+		//
+		// The signature on the view data itself is verified in every branch, since the signer of a view data
+		// is counted towards the quorum that decides on an in flight proposal.
+		// On the branches where this node is ahead of the view data it might not have the right configuration
+		// to verify the signature, for example when the last decision it is ahead by was a reconfiguration.
+		// Such a view data is ignored rather than invalidating the whole message, and if that leaves too few
+		// authenticated view data then this node syncs and expects to be able to process the new view afterwards.
 
 		if vd.LastDecision.Metadata == nil { // this is a genesis proposal
-			if mySequence > 0 {
-				// can't validate the signature since I am ahead
-				if err := ValidateInFlight(vd.InFlightProposal, 0); err != nil {
-					v.Logger.Warnf("Node %d is processing newView message, but the in flight proposal of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
-					return false, false, false
-				}
-				validViewDataMsgs++
+			if err := v.Verifier.VerifySignature(types.Signature{ID: svd.GetSigner(), Value: svd.GetSignature(), Msg: svd.GetRawViewData()}); err != nil {
+				v.Logger.Warnf("Node %d is processing newView message, but signature of %s is invalid, ignoring it, error: %v", v.SelfID, signedViewDataToString(svd), err)
 				continue
 			}
-			if err := v.Verifier.VerifySignature(types.Signature{ID: svd.Signer, Value: svd.Signature, Msg: svd.RawViewData}); err != nil {
-				v.Logger.Warnf("Node %d is processing newView message, but signature of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
-				return false, false, false
-			}
-			if err := ValidateInFlight(vd.InFlightProposal, 0); err != nil {
+			if err := ValidateInFlightEntries(vd, 0, v.depth()); err != nil {
 				v.Logger.Warnf("Node %d is processing newView message, but the in flight proposal of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
-				return false, false, false
+				return false, false, false, nil
 			}
-			validViewDataMsgs++
+			authenticated[svd.GetSigner()] = vd
 			continue
 		}
 
 		lastDecisionMD := &protos.ViewMetadata{}
-		if err := proto.Unmarshal(vd.LastDecision.Metadata, lastDecisionMD); err != nil {
+		if err := proto.Unmarshal(vd.GetLastDecision().GetMetadata(), lastDecisionMD); err != nil {
 			v.Logger.Warnf("Node %d is processing newView message, but was unable to unmarshal the last decision of %s, err: %v", v.SelfID, signedViewDataToString(svd), err)
-			return false, false, false
+			return false, false, false, nil
 		}
-		if lastDecisionMD.ViewId >= vd.NextView {
-			v.Logger.Warnf("Node %d is processing newView message, but the last decision view %d is greater or equal to requested next view %d of %s", v.SelfID, lastDecisionMD.ViewId, vd.NextView, signedViewDataToString(svd))
-			return false, false, false
+		if lastDecisionMD.GetViewId() >= vd.GetNextView() {
+			v.Logger.Warnf("Node %d is processing newView message, but the last decision view %d is greater or equal to requested next view %d of %s", v.SelfID, lastDecisionMD.GetViewId(), vd.GetNextView(), signedViewDataToString(svd))
+			return false, false, false, nil
 		}
 
-		if lastDecisionMD.LatestSequence > mySequence+1 { // this is a decision in the future, can't verify it and should sync
+		if lastDecisionMD.GetLatestSequence() > mySequence+1 { // this is a decision in the future, can't verify it and should sync
 			v.Synchronizer.Sync() // TODO check if I managed to sync to latest decision, revalidate new view, and join the other nodes
-			return true, true, false
+			return true, true, false, nil
 		}
 
-		if lastDecisionMD.LatestSequence < mySequence { // this is a decision in the past
-			// can't validate the signature since I am ahead
-			if err := ValidateInFlight(vd.InFlightProposal, lastDecisionMD.LatestSequence); err != nil {
-				v.Logger.Warnf("Node %d is processing newView message, but the in flight proposal of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
-				return false, false, false
+		if lastDecisionMD.GetLatestSequence() < mySequence { // this is a decision in the past
+			// the signature on the view data is verified as well, it does not depend on the last decision
+			if err := v.Verifier.VerifySignature(types.Signature{ID: svd.GetSigner(), Value: svd.GetSignature(), Msg: svd.GetRawViewData()}); err != nil {
+				v.Logger.Warnf("Node %d is processing newView message, but signature of %s is invalid, ignoring it, error: %v", v.SelfID, signedViewDataToString(svd), err)
+				continue
 			}
-			validViewDataMsgs++
+			if err := ValidateInFlightEntries(vd, lastDecisionMD.GetLatestSequence(), v.depth()); err != nil {
+				v.Logger.Warnf("Node %d is processing newView message, but the in flight proposal of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
+				return false, false, false, nil
+			}
+			authenticated[svd.GetSigner()] = vd
 			continue
 		}
 
-		if lastDecisionMD.LatestSequence == mySequence { // just make sure that we have the same last decision, can't verify the signatures of this last decision since this might have been a reconfiguration
+		if lastDecisionMD.GetLatestSequence() == mySequence { // just make sure that we have the same last decision, can't verify the signatures of this last decision since this might have been a reconfiguration
 			// the signature on this message can be verified
-			if err := v.Verifier.VerifySignature(types.Signature{ID: svd.Signer, Value: svd.Signature, Msg: svd.RawViewData}); err != nil {
+			if err := v.Verifier.VerifySignature(types.Signature{ID: svd.GetSigner(), Value: svd.GetSignature(), Msg: svd.GetRawViewData()}); err != nil {
 				v.Logger.Warnf("Node %d is processing newView message, but signature of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
-				return false, false, false
+				return false, false, false, nil
 			}
 
 			// compare the last decision itself
-			if !proto.Equal(vd.LastDecision, myLastDecision) {
+			if !proto.Equal(vd.GetLastDecision(), myLastDecision) {
 				v.Logger.Warnf("Node %d is processing newView message, but the last decision of %s is with the same sequence but is not equal", v.SelfID, signedViewDataToString(svd))
-				return false, false, false
+				return false, false, false, nil
 			}
 
-			if err := ValidateInFlight(vd.InFlightProposal, lastDecisionMD.LatestSequence); err != nil {
+			if err := ValidateInFlightEntries(vd, lastDecisionMD.GetLatestSequence(), v.depth()); err != nil {
 				v.Logger.Warnf("Node %d is processing newView message, but the in flight proposal of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
-				return false, false, false
+				return false, false, false, nil
 			}
 
-			validViewDataMsgs++
+			authenticated[svd.GetSigner()] = vd
 			continue
 		}
 
-		if lastDecisionMD.LatestSequence != mySequence+1 {
+		if lastDecisionMD.GetLatestSequence() != mySequence+1 {
 			v.Logger.Warnf("Node %d is processing newView message, but the last decision sequence is not equal to this node's sequence + 1", v.SelfID)
-			return false, false, false
+			return false, false, false, nil
 		}
 
 		_, err := ValidateLastDecision(vd, v.quorum, v.N, v.Verifier)
 		if err != nil {
 			v.Logger.Warnf("Node %d is processing newView message, but the last decision of %s is invalid, reason: %v", v.SelfID, signedViewDataToString(svd), err)
-			return false, false, false
+			return false, false, false, nil
 		}
 
 		proposal := types.Proposal{
-			Header:               vd.LastDecision.Header,
-			Metadata:             vd.LastDecision.Metadata,
-			Payload:              vd.LastDecision.Payload,
-			VerificationSequence: int64(vd.LastDecision.VerificationSequence),
+			Header:               vd.GetLastDecision().GetHeader(),
+			Metadata:             vd.GetLastDecision().GetMetadata(),
+			Payload:              vd.GetLastDecision().GetPayload(),
+			VerificationSequence: int64(vd.GetLastDecision().GetVerificationSequence()),
 		}
 		signatures := make([]types.Signature, 0)
-		for _, sig := range vd.LastDecisionSignatures {
+		for _, sig := range vd.GetLastDecisionSignatures() {
 			signature := types.Signature{
-				ID:    sig.Signer,
-				Value: sig.Value,
-				Msg:   sig.Msg,
+				ID:    sig.GetSigner(),
+				Value: sig.GetValue(),
+				Msg:   sig.GetMsg(),
 			}
 			signatures = append(signatures, signature)
 		}
@@ -1068,50 +1238,63 @@ func (v *ViewChanger) validateNewViewMsg(msg *protos.NewView) (valid bool, sync 
 
 		select { // if there was a delivery with a reconfig we need to stop here before verify signature
 		case <-v.stopChan:
-			return false, false, false
+			return false, false, false, nil
 		default:
 		}
 
-		if err = v.Verifier.VerifySignature(types.Signature{ID: svd.Signer, Value: svd.Signature, Msg: svd.RawViewData}); err != nil {
+		if err = v.Verifier.VerifySignature(types.Signature{ID: svd.GetSigner(), Value: svd.GetSignature(), Msg: svd.GetRawViewData()}); err != nil {
 			v.Logger.Warnf("Node %d is processing newView message, but signature of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
-			return false, false, false
+			return false, false, false, nil
 		}
 
-		if err = ValidateInFlight(vd.InFlightProposal, lastDecisionMD.LatestSequence); err != nil {
+		if err = ValidateInFlightEntries(vd, lastDecisionMD.GetLatestSequence(), v.depth()); err != nil {
 			v.Logger.Warnf("Node %d is processing newView message, but the in flight proposal of %s is invalid, error: %v", v.SelfID, signedViewDataToString(svd), err)
-			return false, false, false
+			return false, false, false, nil
 		}
 
-		return true, false, true
+		return true, false, true, nil
 	}
 
-	if validViewDataMsgs < v.quorum {
-		v.Logger.Warnf("Node %d is processing newView message, but there was only %d valid view data messages while the quorum is %d", v.SelfID, validViewDataMsgs, v.quorum)
-		return false, false, false
+	if len(authenticated) < v.quorum {
+		v.Logger.Warnf("Node %d is processing newView message, but there were only %d authenticated view data messages while the quorum is %d", v.SelfID, len(authenticated), v.quorum)
+		// this node might be missing the configuration needed to authenticate the view data,
+		// hence it syncs and expects to be able to process the new view message afterwards
+		v.syncForUnauthenticatedNewView()
+		return true, true, false, nil
 	}
 
-	v.Logger.Debugf("Node %d found a quorum of valid view data messages within the new view message", v.SelfID)
-	return true, false, false
+	// The new leader is the node that collected the view data messages of the others,
+	// so its own attestation must be part of the new view message. Without it the other
+	// signers would be speaking on behalf of a view they never verified with the leader.
+	// It must be authenticated, otherwise a view data of the leader that was ignored does not count.
+	leader := v.getLeader()
+	if _, exists := authenticated[leader]; !exists {
+		v.Logger.Warnf("Node %d is processing newView message, but it does not contain an authenticated signed view data message of the new leader %d", v.SelfID, leader)
+		return false, false, false, nil
+	}
+
+	v.Logger.Debugf("Node %d found a quorum of authenticated view data messages within the new view message", v.SelfID)
+	return true, false, false, authenticated
 }
 
-func (v *ViewChanger) extractViewDataMessages(msg *protos.NewView) []*protos.ViewData {
-	signed := msg.GetSignedViewData()
-	vds := make([]*protos.ViewData, 0)
-	for _, svd := range signed {
-		vd := &protos.ViewData{}
-		if err := proto.Unmarshal(svd.RawViewData, vd); err != nil {
-			v.Logger.Panicf("Node %d was unable to unmarshal viewData from the newView message, error: %v", v.SelfID, err)
-		}
-		vds = append(vds, vd)
+// syncForUnauthenticatedNewView syncs when a new view message does not contain a quorum of view data
+// this node is able to authenticate, since it might be missing the state or the configuration needed
+// to authenticate the rest of them. It syncs at most once per view, so that a faulty leader cannot
+// make this node sync over and over again.
+func (v *ViewChanger) syncForUnauthenticatedNewView() {
+	if v.syncedForNewView {
+		v.Logger.Warnf("Node %d already synced in view %d because of a new view message it could not authenticate, not syncing again", v.SelfID, v.currView)
+		return
 	}
-	return vds
+	v.syncedForNewView = true
+	v.Synchronizer.Sync()
 }
 
 func (v *ViewChanger) processNewViewMsg(msg *protos.NewView) {
-	valid, calledSync, calledDeliver := v.validateNewViewMsg(msg)
+	valid, calledSync, calledDeliver, authenticated := v.validateNewViewMsg(msg)
 	for calledDeliver {
 		v.Logger.Debugf("Node %d is processing a newView message, and delivered a proposal", v.SelfID)
-		valid, calledSync, calledDeliver = v.validateNewViewMsg(msg)
+		valid, calledSync, calledDeliver, authenticated = v.validateNewViewMsg(msg)
 	}
 	if !valid {
 		v.Logger.Warnf("Node %d is processing a newView message, but the message is invalid", v.SelfID)
@@ -1122,7 +1305,8 @@ func (v *ViewChanger) processNewViewMsg(msg *protos.NewView) {
 		return
 	}
 
-	ok, noInFlight, inFlightProposal, err := CheckInFlight(v.extractViewDataMessages(msg), v.f, v.quorum, v.N, v.Verifier)
+	// only the view data that was authenticated is counted when deciding on the in flight proposals
+	ok, prefix, err := CheckInFlightPrefix(authenticated, v.f, v.quorum, v.depth())
 	if err != nil {
 		v.Logger.Panicf("The check of the in flight proposal by node %d returned an error: %v", v.SelfID, err)
 	}
@@ -1131,9 +1315,24 @@ func (v *ViewChanger) processNewViewMsg(msg *protos.NewView) {
 		return
 	}
 
-	if !noInFlight && !v.commitInFlightProposal(inFlightProposal) {
-		v.Logger.Warnf("Node %d was unable to commit the in flight proposal, not changing the view", v.SelfID)
-		return
+	// The prefix is committed in order; every proposal must follow this node's checkpoint when its turn comes.
+	// A proposal the checkpoint already passed (delivered meanwhile, by a sync or by the previous attempt) is
+	// skipped; a gap means a sync moved the checkpoint past the prefix, and the view change is retried.
+	for i, inFlightProposal := range prefix {
+		mySequence, _ := v.extractCurrentSequence()
+		seq := proposalSequenceOf(types.Proposal{Metadata: inFlightProposal.GetMetadata()})
+		if seq <= mySequence {
+			v.Logger.Debugf("Node %d already delivered sequence %d, skipping it in the prefix", v.SelfID, seq)
+			continue
+		}
+		if seq != mySequence+1 {
+			v.Logger.Warnf("Node %d is at sequence %d but the next proposal of the prefix has sequence %d, not changing the view", v.SelfID, mySequence, seq)
+			return
+		}
+		if !v.commitInFlightProposal(inFlightProposal) {
+			v.Logger.Warnf("Node %d was unable to commit the in flight proposal, not changing the view (proposal %d of %d of the prefix)", v.SelfID, i+1, len(prefix))
+			return
+		}
 	}
 
 	mySequence, _ := v.extractCurrentSequence()
@@ -1146,7 +1345,7 @@ func (v *ViewChanger) processNewViewMsg(msg *protos.NewView) {
 			},
 		},
 	}
-	if err = v.State.Save(newViewToSave); err != nil {
+	if err = v.State.Save(newViewToSave, false); err != nil {
 		v.Logger.Panicf("Failed to save message to state, error: %v", err)
 	}
 
@@ -1156,6 +1355,7 @@ func (v *ViewChanger) processNewViewMsg(msg *protos.NewView) {
 	default:
 	}
 
+	v.acceptedNewView = true
 	v.realView = v.currView
 	v.MetricsViewChange.RealView.Set(float64(v.realView))
 	v.nvs.clear()
@@ -1190,35 +1390,48 @@ func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success
 		return
 	}
 	proposalMD := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(proposal.Metadata, proposalMD); err != nil {
+	if err := proto.Unmarshal(proposal.GetMetadata(), proposalMD); err != nil {
 		v.Logger.Panicf("Node %d is unable to unmarshal the in flight proposal metadata, err: %v", v.SelfID, err)
 	}
 
 	if myLastDecision.Metadata != nil { // if metadata is nil then I am at genesis proposal and I should commit the in flight proposal anyway
 		lastDecisionMD := &protos.ViewMetadata{}
-		if err := proto.Unmarshal(myLastDecision.Metadata, lastDecisionMD); err != nil {
+		if err := proto.Unmarshal(myLastDecision.GetMetadata(), lastDecisionMD); err != nil {
 			v.Logger.Panicf("Node %d is unable to unmarshal its own last decision metadata from checkpoint, err: %v", v.SelfID, err)
 		}
-		if lastDecisionMD.LatestSequence == proposalMD.LatestSequence {
-			v.Logger.Debugf("Node %d already decided on sequence %d and so it will not commit the in flight proposal with the same sequence", v.SelfID, lastDecisionMD.LatestSequence)
-			v.Logger.Debugf("Node %d is comparing its last decision with the in flight proposal with the same sequence %d", v.SelfID, lastDecisionMD.LatestSequence)
+		if lastDecisionMD.GetLatestSequence() == proposalMD.GetLatestSequence() {
+			v.Logger.Debugf("Node %d already decided on sequence %d and so it will not commit the in flight proposal with the same sequence", v.SelfID, lastDecisionMD.GetLatestSequence())
+			v.Logger.Debugf("Node %d is comparing its last decision with the in flight proposal with the same sequence %d", v.SelfID, lastDecisionMD.GetLatestSequence())
 			if !proto.Equal(myLastDecision, proposal) {
 				v.Logger.Warnf("Node %d compared its last decision with the in flight proposal, which has the same sequence, but they are not equal", v.SelfID)
 				return false
 			}
 			return true // I already decided on the in flight proposal
 		}
-		if lastDecisionMD.LatestSequence != proposalMD.LatestSequence-1 {
-			v.Logger.Panicf("Node %d got an in flight proposal with sequence %d while its last decision was on sequence %d", v.SelfID, proposalMD.LatestSequence, lastDecisionMD.LatestSequence)
+		if lastDecisionMD.GetLatestSequence() > proposalMD.GetLatestSequence() {
+			// A sync moved the checkpoint past the proposal while the prefix was being committed.
+			v.Logger.Debugf("Node %d already decided on sequence %d, above the in flight proposal with sequence %d, so it will not commit it", v.SelfID, lastDecisionMD.GetLatestSequence(), proposalMD.GetLatestSequence())
+			return true
+		}
+		if lastDecisionMD.GetLatestSequence() != proposalMD.GetLatestSequence()-1 {
+			v.Logger.Panicf("Node %d got an in flight proposal with sequence %d while its last decision was on sequence %d", v.SelfID, proposalMD.GetLatestSequence(), lastDecisionMD.GetLatestSequence())
 		}
 	}
 
-	v.Logger.Debugf("Node %d is creating a view %d for the in flight proposal", v.SelfID, proposalMD.ViewId)
+	v.Logger.Debugf("Node %d is creating a view %d for the in flight proposal", v.SelfID, proposalMD.GetViewId())
 
-	inFlightViewNum := proposalMD.ViewId
-	inFlightViewLatestSeq := proposalMD.LatestSequence
+	inFlightViewNum := proposalMD.GetViewId()
+	inFlightViewLatestSeq := proposalMD.GetLatestSequence()
 
 	v.inFlightViewLock.Lock()
+	attempt := &inFlightAttempt{
+		decideCh: make(chan struct{}, 1),
+		syncCh:   make(chan struct{}, 1),
+	}
+	callbacks := &inFlightAttemptCallbacks{
+		vc:      v,
+		attempt: attempt,
+	}
 	inFlightView := &View{
 		RetrieveCheckpoint: v.Checkpoint.Get,
 		DecisionsPerLeader: v.DecisionsPerLeader,
@@ -1228,9 +1441,9 @@ func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success
 		Number:             inFlightViewNum,
 		LeaderID:           v.SelfID, // so that no byzantine leader will cause a complain
 		Quorum:             v.quorum,
-		Decider:            v,
+		Decider:            callbacks,
 		FailureDetector:    v,
-		Sync:               v,
+		Sync:               callbacks,
 		Logger:             v.Logger,
 		Comm:               v.Comm,
 		Verifier:           v.Verifier,
@@ -1242,7 +1455,11 @@ func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success
 		Phase:              PREPARED,
 		MetricsBlacklist:   v.MetricsBlacklist,
 		MetricsView:        v.MetricsView,
+		// The commits of the sequences above this one, which the nodes ahead send while the prefix is being
+		// committed, are accepted into their slots instead of being taken for a sign that this node is behind.
+		PipelineDepth: v.PipelineDepth,
 	}
+	attempt.viewRef = inFlightView
 	inFlightView.MetricsView.ViewNumber.Set(float64(inFlightView.Number))
 	inFlightView.MetricsView.LeaderID.Set(float64(inFlightView.LeaderID))
 	inFlightView.MetricsView.ProposalSequence.Set(float64(inFlightView.ProposalSequence))
@@ -1251,11 +1468,13 @@ func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success
 
 	v.inFlightView = inFlightView
 	v.inFlightView.inFlightProposal = &types.Proposal{
-		VerificationSequence: int64(proposal.VerificationSequence),
-		Metadata:             proposal.Metadata,
-		Payload:              proposal.Payload,
-		Header:               proposal.Header,
+		VerificationSequence: int64(proposal.GetVerificationSequence()),
+		Metadata:             proposal.GetMetadata(),
+		Payload:              proposal.GetPayload(),
+		Header:               proposal.GetHeader(),
 	}
+	// so that once the in flight proposal is decided its requests are removed from the pool
+	v.inFlightView.inFlightRequests = v.Verifier.RequestsFromProposal(*v.inFlightView.inFlightProposal)
 	v.inFlightView.myProposalSig = v.Signer.SignProposal(*v.inFlightView.inFlightProposal, nil)
 	v.inFlightView.lastBroadcastSent = &protos.Message{
 		Content: &protos.Message_Commit{
@@ -1276,20 +1495,28 @@ func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success
 	<-v.Ticker
 	<-v.Ticker
 
+	inFlightView.recordPrePrepareBegin(inFlightView.ProposalSequence) // the latency of processing the in flight proposal is measured from here
 	inFlightView.Start()
-	defer inFlightView.Abort()
+	defer func() {
+		inFlightView.Abort()
+		v.inFlightViewLock.Lock()
+		if v.inFlightView == inFlightView {
+			v.inFlightView = nil
+		}
+		v.inFlightViewLock.Unlock()
+	}()
 
 	v.inFlightViewLock.Unlock()
 
-	v.Logger.Debugf("Node %d started a view %d for the in flight proposal", v.SelfID, v.inFlightView.Number)
+	v.Logger.Debugf("Node %d started a view %d for the in flight proposal", v.SelfID, inFlightViewNum)
 
 	// wait for view to finish or time out
 	for {
 		select {
-		case <-v.inFlightDecideChan:
+		case <-attempt.decideCh:
 			v.Logger.Infof("In-flight view %d with latest sequence %d has committed a decision", inFlightViewNum, inFlightViewLatestSeq)
 			return true
-		case <-v.inFlightSyncChan:
+		case <-attempt.syncCh:
 			v.Logger.Infof("In-flight view %d with latest sequence %d has asked to sync", inFlightViewNum, inFlightViewLatestSeq)
 			return false
 		case now := <-v.Ticker:
@@ -1305,9 +1532,10 @@ func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success
 	}
 }
 
-// Decide delivers to the application and informs the view changer after delivery
-func (v *ViewChanger) Decide(proposal types.Proposal, signatures []types.Signature, requests []types.RequestInfo) {
-	v.inFlightView.stop()
+// decideInFlight delivers the decision of the in-flight proposal view to the application
+// and informs the waiter of the given attempt after delivery.
+func (v *ViewChanger) decideInFlight(attempt *inFlightAttempt, proposal types.Proposal, signatures []types.Signature, requests []types.RequestInfo) {
+	attempt.viewRef.stop()
 	v.Logger.Debugf("Delivering to app from Decide the last decision proposal")
 	reconfig := v.Application.Deliver(proposal, signatures)
 	if reconfig.InLatestDecision {
@@ -1322,25 +1550,28 @@ func (v *ViewChanger) Decide(proposal types.Proposal, signatures []types.Signatu
 	}
 	v.Pruner.MaybePruneRevokedRequests()
 
+	// The waiter may have already left (timed out or stopped), so never block on it.
 	select {
-	case v.inFlightDecideChan <- struct{}{}:
-		return
-	case <-v.stopChan:
-		return
+	case attempt.decideCh <- struct{}{}:
+	default:
 	}
 }
 
-// Complain panics when a view change is requested
+// Complain is called by the view of the in flight proposal, which then stops, and so it is only logged
 func (v *ViewChanger) Complain(viewNum uint64, stopView bool) {
-	v.Logger.Panicf("Node %d has complained while in the view for the in flight proposal", v.SelfID)
+	v.Logger.Warnf("Node %d has complained while in the view for the in flight proposal", v.SelfID)
 }
 
-// Sync calls the synchronizer and informs the view changer of the sync
-func (v *ViewChanger) Sync() {
+// syncInFlight calls the synchronizer and informs the waiter of the given attempt of the sync.
+func (v *ViewChanger) syncInFlight(attempt *inFlightAttempt) {
 	// the in flight proposal view asked to sync
 	v.Logger.Debugf("Node %d is calling sync because the in flight proposal view has asked to sync", v.SelfID)
 	v.Synchronizer.Sync()
-	v.inFlightSyncChan <- struct{}{}
+	// The waiter may have already left (timed out or stopped), so never block on it.
+	select {
+	case attempt.syncCh <- struct{}{}:
+	default:
+	}
 }
 
 // HandleViewMessage passes a message to the in flight proposal view if applicable
@@ -1356,8 +1587,8 @@ func (v *ViewChanger) HandleViewMessage(sender uint64, m *protos.Message) {
 func (v *ViewChanger) blacklist() []uint64 {
 	prop, _ := v.Checkpoint.Get()
 	md := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(prop.Metadata, md); err != nil {
+	if err := proto.Unmarshal(prop.GetMetadata(), md); err != nil {
 		v.Logger.Panicf("Failed unmarshalling metadata: %v", err)
 	}
-	return md.BlackList
+	return md.GetBlackList()
 }

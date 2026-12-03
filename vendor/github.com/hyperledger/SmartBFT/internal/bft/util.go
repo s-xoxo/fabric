@@ -7,14 +7,17 @@ package bft
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/asn1"
 	"encoding/base64"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/hyperledger/SmartBFT/pkg/api"
 	"github.com/hyperledger/SmartBFT/pkg/types"
@@ -46,15 +49,15 @@ func viewNumber(m *protos.Message) uint64 {
 
 func proposalSequence(m *protos.Message) uint64 {
 	if pp := m.GetPrePrepare(); pp != nil {
-		return pp.Seq
+		return pp.GetSeq()
 	}
 
 	if prp := m.GetPrepare(); prp != nil {
-		return prp.Seq
+		return prp.GetSeq()
 	}
 
 	if cmt := m.GetCommit(); cmt != nil {
-		return cmt.Seq
+		return cmt.GetSeq()
 	}
 
 	return math.MaxUint64
@@ -87,7 +90,7 @@ func getLeaderID(
 		return nodes[view%n]
 	}
 
-	for i := range len(nodes) {
+	for i := range nodes {
 		index := (view + (decisionsInView / decisionsPerLeader)) + uint64(i)
 		node := nodes[index%n]
 		_, exists := blackListed[node]
@@ -181,9 +184,15 @@ func computeQuorum(n uint64) (q int, f int) {
 
 // InFlightData records proposals that are in-flight,
 // as well as their corresponding prepares.
+//
+// With a pipeline depth above one several proposals are in flight at the same time, so the
+// entries are keyed by proposal sequence. The getters report the lowest sequence in flight:
+// the view change protocol recovers one proposal, the one with sequence maxLastDecision+1,
+// and that is the lowest undelivered sequence. With a single entry (the sequential case) the
+// getters return that entry, exactly as before.
 type InFlightData struct {
-	lock sync.RWMutex
-	v    *inFlightProposalData
+	lock    sync.RWMutex
+	entries map[uint64]*inFlightProposalData
 }
 
 type inFlightProposalData struct {
@@ -191,59 +200,193 @@ type inFlightProposalData struct {
 	prepared bool
 }
 
-// InFlightProposal returns an in-flight proposal or nil if there is no such.
+// lowest returns the entry with the lowest sequence, or nil if there is none. Call under the lock.
+func (ifp *InFlightData) lowest() *inFlightProposalData {
+	var (
+		lowestSeq uint64
+		lowest    *inFlightProposalData
+	)
+	for seq, entry := range ifp.entries {
+		if lowest == nil || seq < lowestSeq {
+			lowestSeq, lowest = seq, entry
+		}
+	}
+	return lowest
+}
+
+// InFlightProposal returns the in-flight proposal with the lowest sequence, or nil if there is no such.
 func (ifp *InFlightData) InFlightProposal() *types.Proposal {
 	ifp.lock.RLock()
 	defer ifp.lock.RUnlock()
 
-	if ifp.v == nil {
+	entry := ifp.lowest()
+	if entry == nil {
 		return nil
 	}
 
-	return ifp.v.proposal
+	return entry.proposal
 }
 
-// IsInFlightPrepared returns true if the in-flight proposal is prepared.
+// IsInFlightPrepared returns true if the in-flight proposal with the lowest sequence is prepared.
 func (ifp *InFlightData) IsInFlightPrepared() bool {
 	ifp.lock.RLock()
 	defer ifp.lock.RUnlock()
 
-	if ifp.v == nil {
+	entry := ifp.lowest()
+	if entry == nil {
 		return false
 	}
 
-	return ifp.v.prepared
+	return entry.prepared
 }
 
-// StoreProposal stores an in-flight proposal.
-func (ifp *InFlightData) StoreProposal(prop types.Proposal) {
-	p := prop
+// InFlightProposalAndPrepared returns the in-flight proposal with the lowest sequence, or nil if there is no such,
+// together with whether it is prepared, so that the two are never taken from different proposals.
+func (ifp *InFlightData) InFlightProposalAndPrepared() (*types.Proposal, bool) {
+	ifp.lock.RLock()
+	defer ifp.lock.RUnlock()
 
-	ifp.lock.Lock()
-	defer ifp.lock.Unlock()
-
-	ifp.v = &inFlightProposalData{proposal: &p}
-}
-
-// StorePrepares stores alongside the already stored in-flight proposal that it is prepared.
-func (ifp *InFlightData) StorePrepares(view, seq uint64) {
-	prop := ifp.InFlightProposal()
-	if prop == nil {
-		panic("stored prepares but proposal is not initialized")
+	entry := ifp.lowest()
+	if entry == nil {
+		return nil, false
 	}
+
+	return entry.proposal, entry.prepared
+}
+
+// StoreProposal stores an in-flight proposal under the sequence in its metadata.
+// A proposal whose metadata cannot be unmarshaled is stored under sequence 0; on the
+// operational path the metadata was verified before the proposal is stored.
+func (ifp *InFlightData) StoreProposal(prop types.Proposal) {
+	md := &protos.ViewMetadata{}
+	if err := proto.Unmarshal(prop.Metadata, md); err != nil {
+		md = &protos.ViewMetadata{}
+	}
+	ifp.StoreProposalAt(md.GetLatestSequence(), prop)
+}
+
+// StoreProposalAt stores an in-flight proposal under the given sequence, replacing an entry with that sequence.
+func (ifp *InFlightData) StoreProposalAt(seq uint64, prop types.Proposal) {
 	p := prop
 
 	ifp.lock.Lock()
 	defer ifp.lock.Unlock()
 
-	ifp.v = &inFlightProposalData{proposal: p, prepared: true}
+	if ifp.entries == nil {
+		ifp.entries = make(map[uint64]*inFlightProposalData)
+	}
+	ifp.entries[seq] = &inFlightProposalData{proposal: &p}
+}
+
+// StorePrepares stores alongside the already stored in-flight proposal of the given sequence that it is prepared.
+// When no proposal is stored under that sequence but exactly one proposal is in flight, that one is marked, as
+// it was when a single proposal was tracked (a proposal stored without metadata is under sequence 0).
+// The prepared flag is evidence about one proposal: it is refused, and false returned, when the commit it comes
+// from names another view than the proposal's metadata does.
+func (ifp *InFlightData) StorePrepares(view, seq uint64) bool {
+	ifp.lock.Lock()
+	defer ifp.lock.Unlock()
+
+	entry, exists := ifp.entries[seq]
+	if !exists {
+		if len(ifp.entries) != 1 {
+			panic("stored prepares but proposal is not initialized")
+		}
+		for s, only := range ifp.entries {
+			seq, entry = s, only
+		}
+	}
+
+	if len(entry.proposal.Metadata) > 0 {
+		md := &protos.ViewMetadata{}
+		if proto.Unmarshal(entry.proposal.Metadata, md) == nil && md.GetViewId() != view {
+			return false
+		}
+	}
+
+	ifp.entries[seq] = &inFlightProposalData{proposal: entry.proposal, prepared: true}
+	return true
+}
+
+// inFlightEntry is one proposal in flight, as reported to a view change.
+type inFlightEntry struct {
+	seq      uint64
+	proposal *types.Proposal
+	prepared bool
+}
+
+// inFlightEntries returns every in-flight proposal, lowest sequence first.
+func (ifp *InFlightData) inFlightEntries() []inFlightEntry {
+	ifp.lock.RLock()
+	defer ifp.lock.RUnlock()
+
+	all := make([]inFlightEntry, 0, len(ifp.entries))
+	for seq, entry := range ifp.entries {
+		all = append(all, inFlightEntry{seq: seq, proposal: entry.proposal, prepared: entry.prepared})
+	}
+	slices.SortFunc(all, func(a, b inFlightEntry) int { return cmp.Compare(a.seq, b.seq) })
+	return all
+}
+
+// clearAbove forgets every in-flight proposal with a sequence above the given one: when a view starts at that
+// sequence, the proposals above it belong to the suffix the view change discarded (rule D1), and must not be
+// reported as in flight by the next view change. The entry at the sequence itself stays: it is the proposal the
+// previous view did not get decided, which the next view change reports again, as the sequential view always did.
+func (ifp *InFlightData) clearAbove(seq uint64) {
+	if ifp == nil { // a controller built without in-flight data (tests)
+		return
+	}
+	ifp.lock.Lock()
+	defer ifp.lock.Unlock()
+
+	for s := range ifp.entries {
+		if s > seq {
+			delete(ifp.entries, s)
+		}
+	}
 }
 
 func (ifp *InFlightData) clear() {
 	ifp.lock.Lock()
 	defer ifp.lock.Unlock()
 
-	ifp.v = nil
+	ifp.entries = nil
+}
+
+// clearUpTo forgets every in-flight proposal with a sequence up to and including the given one,
+// which was synced from the other nodes, so it is no longer in flight.
+func (ifp *InFlightData) clearUpTo(seq uint64) {
+	ifp.lock.Lock()
+	defer ifp.lock.Unlock()
+
+	for s := range ifp.entries {
+		if s <= seq {
+			delete(ifp.entries, s)
+		}
+	}
+}
+
+// pruneDelivered forgets the in-flight proposals with a sequence up to and including the delivered one,
+// except for the entry with the highest sequence, which stays even when it was delivered: the sequential
+// case keeps its single entry after delivery, so what a view data message carries is unchanged (a delivered
+// proposal is not reported as in flight anyway, only its prepared flag is carried). With several entries
+// the delivered ones go, so the lowest entry is the proposal that is actually in flight.
+func (ifp *InFlightData) pruneDelivered(seq uint64) {
+	if ifp == nil { // a controller built without in-flight data (tests)
+		return
+	}
+	ifp.lock.Lock()
+	defer ifp.lock.Unlock()
+
+	var highest uint64
+	for s := range ifp.entries {
+		highest = max(highest, s)
+	}
+	for s := range ifp.entries {
+		if s <= seq && s != highest {
+			delete(ifp.entries, s)
+		}
+	}
 }
 
 // ProposalMaker implements ProposerBuilder
@@ -267,6 +410,12 @@ type ProposalMaker struct {
 	ViewSequences      *atomic.Value
 	restoreOnceFromWAL sync.Once
 	Checkpoint         *types.Checkpoint
+	// PipelineDepth is the number of proposals a view lets its leader have in flight (0 = 1, sequential).
+	PipelineDepth uint64
+	// PrePrepareResendInterval is how often the leader of a view with a depth above one resends its open pre-prepares.
+	PrePrepareResendInterval time.Duration
+	// Barrier tells which proposals a view with a depth above one processes alone; nil means none.
+	Barrier api.PipelineBarrier
 }
 
 // NewProposer returns a new view
@@ -295,6 +444,10 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 		ViewSequences:      pm.ViewSequences,
 		MetricsBlacklist:   pm.MetricsBlacklist,
 		MetricsView:        pm.MetricsView,
+
+		PipelineDepth:            pm.PipelineDepth,
+		PrePrepareResendInterval: pm.PrePrepareResendInterval,
+		Barrier:                  pm.Barrier,
 	}
 
 	view.ViewSequences.Store(ViewSequence{
@@ -359,11 +512,11 @@ func prePrepareToString(prp *protos.PrePrepare) string {
 	if prp == nil {
 		return "<empty PrePrepare>"
 	}
-	if prp.Proposal == nil {
-		return fmt.Sprintf("<PrePrepare with view: %d, seq: %d, empty proposal>", prp.View, prp.Seq)
+	if prp.GetProposal() == nil {
+		return fmt.Sprintf("<PrePrepare with view: %d, seq: %d, empty proposal>", prp.GetView(), prp.GetSeq())
 	}
 	return fmt.Sprintf("<PrePrepare with view: %d, seq: %d, payload of %d bytes, header: %s>",
-		prp.View, prp.Seq, len(prp.Proposal.Payload), base64.StdEncoding.EncodeToString(prp.Proposal.Header))
+		prp.GetView(), prp.GetSeq(), len(prp.GetProposal().GetPayload()), base64.StdEncoding.EncodeToString(prp.GetProposal().GetHeader()))
 }
 
 func newViewToString(nv *protos.NewView) string {
@@ -372,9 +525,9 @@ func newViewToString(nv *protos.NewView) string {
 	}
 	buff := bytes.Buffer{}
 	buff.WriteString("< NewView with ")
-	for i, svd := range nv.SignedViewData {
+	for i, svd := range nv.GetSignedViewData() {
 		buff.WriteString(signedViewDataToString(svd))
-		if i == len(nv.SignedViewData)-1 {
+		if i == len(nv.GetSignedViewData())-1 {
 			break
 		}
 		buff.WriteString(", ")
@@ -388,12 +541,12 @@ func signedViewDataToString(svd *protos.SignedViewData) string {
 		return "empty ViewData"
 	}
 	vd := &protos.ViewData{}
-	if err := proto.Unmarshal(svd.RawViewData, vd); err != nil {
-		return fmt.Sprintf("<malformed viewdata from %d>", svd.Signer)
+	if err := proto.Unmarshal(svd.GetRawViewData(), vd); err != nil {
+		return fmt.Sprintf("<malformed viewdata from %d>", svd.GetSigner())
 	}
 
 	return fmt.Sprintf("<ViewData signed by %d with NextView: %d>",
-		svd.Signer, vd.NextView)
+		svd.GetSigner(), vd.GetNextView())
 }
 
 func heartBeatToString(hb *protos.HeartBeat) string {
@@ -401,7 +554,7 @@ func heartBeatToString(hb *protos.HeartBeat) string {
 		return "empty HeartBeat"
 	}
 
-	return fmt.Sprintf("<HeartBeat with view: %d, seq: %d", hb.View, hb.Seq)
+	return fmt.Sprintf("<HeartBeat with view: %d, seq: %d", hb.GetView(), hb.GetSeq())
 }
 
 func heartBeatResponseToString(hbr *protos.HeartBeatResponse) string {
@@ -409,7 +562,7 @@ func heartBeatResponseToString(hbr *protos.HeartBeatResponse) string {
 		return "empty HeartBeatResponse"
 	}
 
-	return fmt.Sprintf("<HeartBeatResponse with view: %d", hbr.View)
+	return fmt.Sprintf("<HeartBeatResponse with view: %d", hbr.GetView())
 }
 
 type blacklist struct {
@@ -427,8 +580,8 @@ type blacklist struct {
 }
 
 func (bl blacklist) computeUpdate() []uint64 {
-	newBlacklist := bl.prevMD.BlackList
-	viewBeforeViewChanges := bl.prevMD.ViewId
+	newBlacklist := bl.prevMD.GetBlackList()
+	viewBeforeViewChanges := bl.prevMD.GetViewId()
 
 	bl.logger.Debugf("view before: %d, current view: %d", viewBeforeViewChanges, bl.currView)
 
@@ -439,15 +592,15 @@ func (bl blacklist) computeUpdate() []uint64 {
 		// However, if we are in any subsequent proposal, then the previous leader's ID was computed by adding 1 to the
 		// latest decisions in view that was committed.
 		offset := uint64(1)
-		if bl.prevMD.LatestSequence == 0 {
+		if bl.prevMD.GetLatestSequence() == 0 {
 			offset = 0
 		}
 
 		// Locate every leader of all views previous to this views.
 		for viewPreviousToThisView := viewBeforeViewChanges; viewPreviousToThisView < bl.currView; viewPreviousToThisView++ {
 			bl.logger.Debugf("viewPreviousToThisView: %d, N: %d, Nodes: %v, rotation: %v, decisions in view: %d, decisions per leader: %d, blacklist: %v",
-				viewPreviousToThisView, bl.n, bl.nodes, bl.leaderRotation, bl.prevMD.DecisionsInView, bl.decisionsPerLeader, bl.prevMD.BlackList)
-			leaderID := getLeaderID(viewPreviousToThisView, bl.n, bl.nodes, bl.leaderRotation, bl.prevMD.DecisionsInView+offset, bl.decisionsPerLeader, bl.prevMD.BlackList)
+				viewPreviousToThisView, bl.n, bl.nodes, bl.leaderRotation, bl.prevMD.GetDecisionsInView(), bl.decisionsPerLeader, bl.prevMD.GetBlackList())
+			leaderID := getLeaderID(viewPreviousToThisView, bl.n, bl.nodes, bl.leaderRotation, bl.prevMD.GetDecisionsInView()+offset, bl.decisionsPerLeader, bl.prevMD.GetBlackList())
 			if leaderID == bl.currentLeader {
 				bl.logger.Debugf("Skipping blacklisting current node (%d)", leaderID)
 				continue
@@ -470,8 +623,8 @@ func (bl blacklist) computeUpdate() []uint64 {
 		newBlacklist = newBlacklist[1:]
 	}
 
-	if len(bl.prevMD.BlackList) != len(newBlacklist) {
-		bl.logger.Infof("Blacklist changed: %v --> %v", bl.prevMD.BlackList, newBlacklist)
+	if len(bl.prevMD.GetBlackList()) != len(newBlacklist) {
+		bl.logger.Infof("Blacklist changed: %v --> %v", bl.prevMD.GetBlackList(), newBlacklist)
 	}
 
 	newBlacklistMap := make(map[uint64]bool, len(newBlacklist))
@@ -515,7 +668,7 @@ func pruneBlacklist(prevBlacklist []uint64, preparesFrom map[uint64]*protos.Prep
 	nodeID2Acks := make(map[uint64]int)
 	for from, gotPrepareFrom := range preparesFrom {
 		logger.Debugf("%d observed prepares from %v", from, gotPrepareFrom)
-		for _, prepareSender := range gotPrepareFrom.Ids {
+		for _, prepareSender := range gotPrepareFrom.GetIds() {
 			nodeID2Acks[prepareSender]++
 		}
 	}
@@ -547,9 +700,9 @@ func CommitSignaturesDigest(sigs []*protos.Signature) []byte {
 	idb := IntDoubleBytes{}
 	for _, sig := range sigs {
 		s := IntDoubleByte{
-			A: int64(sig.Signer),
-			B: sig.Value,
-			C: sig.Msg,
+			A: int64(sig.GetSigner()),
+			B: sig.GetValue(),
+			C: sig.GetMsg(),
 		}
 		idb.A = append(idb.A, s)
 	}
@@ -571,4 +724,24 @@ type IntDoubleByte struct {
 
 type IntDoubleBytes struct {
 	A []IntDoubleByte
+}
+
+// storedWindows is how many windows of sequences above its low watermark a node keeps messages for, at a
+// depth above one. A follower delivers a sequence only once it holds a commit quorum for it, while the leader
+// moves on with the quorum of the other nodes, so up to f followers may fall behind the leader's low watermark
+// by more than one delivery; the pre-prepares the leader sends then are above the follower's processing
+// window, and dropping them would leave the follower waiting for a resend or a sync. Keeping them, as PBFT
+// keeps the messages up to its high watermark, lets the follower process them as soon as its own window
+// reaches them. A sequence is still processed only inside [low, low+W), so the prefix rule of the window is
+// not affected.
+const storedWindows = 4
+
+// acceptDepth returns how far above its low watermark a node with the given pipeline depth accepts messages,
+// and so how far behind the leader a follower may be while it still holds everything it needs to catch up:
+// one sequence with depth 1 (the next sequence, as it always was), storedWindows windows above that.
+func acceptDepth(depth uint64) uint64 {
+	if depth <= 1 {
+		return 1
+	}
+	return storedWindows * depth
 }
