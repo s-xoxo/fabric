@@ -31,6 +31,10 @@ type PipelineConfig struct {
 	// AdaptiveDepth lets a leader lower the number of proposals in flight while a follower lags.
 	// It has no effect without a PipelineDepthMax above one.
 	AdaptiveDepth bool
+	// SyncFollow makes a sync with the "consensus" replication policy go on past its target height for as
+	// long as the cluster keeps handing it blocks, so that a node that syncs while the cluster is ordering
+	// ends within reach of the cluster. It is not an option of the consensus library and needs no pipeline.
+	SyncFollow bool
 }
 
 // pipelineConfigOf returns the pipeline options a configuration carries.

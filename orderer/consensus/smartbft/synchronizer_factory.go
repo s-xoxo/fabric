@@ -38,9 +38,12 @@ type SynchronizerFactory interface {
 	) api.Synchronizer
 }
 
-type synchronizerCreator struct{}
+type synchronizerCreator struct {
+	// followStream is PipelineConfig.SyncFollow.
+	followStream bool
+}
 
-func (*synchronizerCreator) CreateSynchronizer(
+func (sc *synchronizerCreator) CreateSynchronizer(
 	logger *flogging.FabricLogger,
 	localConfigCluster localconfig.Cluster,
 	rtc RuntimeConfig,
@@ -51,7 +54,7 @@ func (*synchronizerCreator) CreateSynchronizer(
 	bccsp bccsp.BCCSP,
 	clusterDialer *cluster.PredicateDialer,
 ) api.Synchronizer {
-	return newSynchronizer(logger, localConfigCluster, rtc, blockToDecision, pruneCommittedRequests, updateRuntimeConfig, support, bccsp, clusterDialer)
+	return newSynchronizer(logger, localConfigCluster, rtc, blockToDecision, pruneCommittedRequests, updateRuntimeConfig, support, bccsp, clusterDialer, sc.followStream)
 }
 
 // newSynchronizer creates a new synchronizer
@@ -65,6 +68,7 @@ func newSynchronizer(
 	support consensus.ConsenterSupport,
 	bccsp bccsp.BCCSP,
 	clusterDialer *cluster.PredicateDialer,
+	followStream bool,
 ) api.Synchronizer {
 	switch localConfigCluster.ReplicationPolicy {
 	case "consensus":
@@ -87,6 +91,7 @@ func newSynchronizer(
 			VerifierFactory:     &verifierCreator{},
 			BFTDelivererFactory: &bftDelivererCreator{},
 			Logger:              logger,
+			FollowStream:        followStream,
 		}
 	case "simple":
 		logger.Debug("Creating simple Synchronizer")

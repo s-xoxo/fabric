@@ -241,7 +241,7 @@ func (c *Consenter) HandleChain(support consensus.ConsenterSupport, metadata *cb
 		c.MetricsWalBFT,
 		c.BCCSP,
 		egressCommFactory,
-		&synchronizerCreator{},
+		&synchronizerCreator{followStream: c.Pipeline.SyncFollow},
 	)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed creating a new BFTChain")

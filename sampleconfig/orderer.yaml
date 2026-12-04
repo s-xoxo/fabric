@@ -356,3 +356,10 @@ Consensus:
   # a follower lags behind, and raise it again once the follower has caught up.
   # It has no effect with a PipelineDepthMax of 1.
   AdaptiveDepth: false
+
+  # SyncFollow makes a sync with the "consensus" replication policy go on past
+  # the height the cluster had when the sync began, for as long as blocks keep
+  # arriving and for no longer than the sync has taken so far. A node that
+  # syncs while the cluster is ordering then ends within reach of the cluster
+  # instead of syncing again. It needs no pipeline.
+  SyncFollow: false

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric/orderer/consensus/smartbft"
@@ -20,6 +21,30 @@ import (
 func TestNewSyncBuffer(t *testing.T) {
 	buff := smartbft.NewSyncBuffer(100)
 	require.NotNil(t, buff)
+}
+
+func TestSyncBuffer_PullBlockWithin(t *testing.T) {
+	t.Run("gives up when no block arrives", func(t *testing.T) {
+		buff := smartbft.NewSyncBuffer(100)
+
+		require.Nil(t, buff.PullBlockWithin(1, 10*time.Millisecond))
+	})
+
+	t.Run("returns a block that is there", func(t *testing.T) {
+		buff := smartbft.NewSyncBuffer(100)
+		blockIn := &common.Block{Header: &common.BlockHeader{Number: 2}}
+		require.NoError(t, buff.HandleBlock("mychannel", blockIn))
+
+		blockOut := buff.PullBlockWithin(2, time.Minute)
+		require.True(t, proto.Equal(blockIn, blockOut))
+	})
+
+	t.Run("returns nil once stopped", func(t *testing.T) {
+		buff := smartbft.NewSyncBuffer(100)
+		buff.Stop()
+
+		require.Nil(t, buff.PullBlockWithin(1, time.Minute))
+	})
 }
 
 func TestSyncBuffer_PullBlock(t *testing.T) {

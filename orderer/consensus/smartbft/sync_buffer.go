@@ -8,6 +8,7 @@ package smartbft
 
 import (
 	"sync"
+	"time"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/pkg/errors"
@@ -44,6 +45,18 @@ func (sb *SyncBuffer) HandleBlock(channelID string, block *common.Block) error {
 }
 
 func (sb *SyncBuffer) PullBlock(seq uint64) *common.Block {
+	return sb.pullBlock(seq, nil)
+}
+
+// PullBlockWithin is PullBlock that gives up, returning nil, when the block has not arrived after the given time.
+func (sb *SyncBuffer) PullBlockWithin(seq uint64, wait time.Duration) *common.Block {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	return sb.pullBlock(seq, timer.C)
+}
+
+func (sb *SyncBuffer) pullBlock(seq uint64, giveUp <-chan time.Time) *common.Block {
 	var block *common.Block
 	for {
 		select {
@@ -60,6 +73,8 @@ func (sb *SyncBuffer) PullBlock(seq uint64) *common.Block {
 			if block.GetHeader().GetNumber() > seq {
 				return nil
 			}
+		case <-giveUp:
+			return nil
 		case <-sb.stopCh:
 			return nil
 		}

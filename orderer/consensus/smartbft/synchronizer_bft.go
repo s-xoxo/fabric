@@ -25,6 +25,10 @@ import (
 	"github.com/pkg/errors"
 )
 
+// syncFollowGrace is how long a sync that follows the stream waits for the next block before it takes the
+// stream to have nothing more to give.
+const syncFollowGrace = 100 * time.Millisecond
+
 type BFTSynchronizer struct {
 	lastReconfig        types.Reconfig
 	selfID              uint64
@@ -39,6 +43,9 @@ type BFTSynchronizer struct {
 	VerifierFactory     VerifierFactory
 	BFTDelivererFactory BFTDelivererFactory
 	Logger              *flogging.FabricLogger
+	// FollowStream makes a sync that reached its target height go on taking the blocks the deliverer keeps
+	// handing it, see followStream.
+	FollowStream bool
 
 	mutex    sync.Mutex
 	syncBuff *SyncBuffer
@@ -86,6 +93,8 @@ func (s *BFTSynchronizer) Buffer() *SyncBuffer {
 }
 
 func (s *BFTSynchronizer) synchronize() (*types.Decision, error) {
+	started := time.Now()
+
 	// === We probe all the endpoints and establish a target height, as well as detect the self endpoint.
 	targetHeight, myEndpoint, err := s.detectTargetHeight()
 	if err != nil {
@@ -113,7 +122,7 @@ func (s *BFTSynchronizer) synchronize() (*types.Decision, error) {
 	defer bftDeliverer.Stop()
 
 	// === Loop on sync-buffer and pull blocks, writing them to the ledger, returning the last block pulled.
-	lastPulledBlock, err := s.getBlocksFromSyncBuffer(startHeight, targetHeight)
+	lastPulledBlock, err := s.getBlocksFromSyncBuffer(startHeight, targetHeight, started)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to get any blocks from SyncBuffer")
 	}
@@ -238,7 +247,7 @@ func (s *BFTSynchronizer) createBFTDeliverer(startHeight uint64, myEndpoint stri
 	return bftDeliverer, nil
 }
 
-func (s *BFTSynchronizer) getBlocksFromSyncBuffer(startHeight, targetHeight uint64) (*common.Block, error) {
+func (s *BFTSynchronizer) getBlocksFromSyncBuffer(startHeight, targetHeight uint64, started time.Time) (*common.Block, error) {
 	targetSeq := targetHeight - 1
 	seq := startHeight
 	var blocksFetched int
@@ -251,21 +260,19 @@ func (s *BFTSynchronizer) getBlocksFromSyncBuffer(startHeight, targetHeight uint
 			s.Logger.Debugf("Failed to fetch block [%d] from cluster", seq)
 			break
 		}
-		if protoutil.IsConfigBlock(block) {
-			s.Support.WriteConfigBlock(block, nil)
-			s.Logger.Debugf("Fetched and committed config block [%d] from cluster", seq)
-		} else {
-			s.Support.WriteBlockSync(block, nil)
-			s.Logger.Debugf("Fetched and committed block [%d] from cluster", seq)
-		}
+		s.commitPulledBlock(block)
 		lastPulledBlock = block
-
-		prevInLatestDecision := s.lastReconfig.InLatestDecision
-		s.lastReconfig = s.OnCommit(lastPulledBlock)
-		s.lastReconfig.InLatestDecision = s.lastReconfig.InLatestDecision || prevInLatestDecision
-		s.Logger.Debugf("Last reconfig %+v", s.lastReconfig)
 		seq++
 		blocksFetched++
+	}
+
+	if s.FollowStream && seq > targetSeq {
+		followed := s.followStream(seq, started)
+		if len(followed) > 0 {
+			lastPulledBlock = followed[len(followed)-1]
+			blocksFetched += len(followed)
+			s.Logger.Infof("Followed the stream for %d blocks past the target height of %d", len(followed), targetHeight)
+		}
 	}
 
 	s.syncBuff.Stop()
@@ -278,4 +285,46 @@ func (s *BFTSynchronizer) getBlocksFromSyncBuffer(startHeight, targetHeight uint
 		blocksFetched, startHeight, lastPulledBlock.GetHeader().GetNumber())
 
 	return lastPulledBlock, nil
+}
+
+// followStream commits the blocks from seq on that the deliverer keeps handing over, and returns them.
+//
+// The target height is the height of the cluster when the sync began. A cluster that keeps ordering is past it
+// by the time the sync reaches it, and when it is further past than the consensus library keeps messages for,
+// the node syncs again, with new connections and the same result. The deliverer is still connected and hands
+// over the later blocks as they are ordered, verified like the ones before them, so the sync goes on taking
+// them: until none arrives for syncFollowGrace, which is how a stream looks that has nothing more to give, and
+// for no longer than the sync has taken so far, because a cluster under load never stops giving.
+func (s *BFTSynchronizer) followStream(seq uint64, started time.Time) []*common.Block {
+	deadline := time.Now().Add(max(time.Since(started), syncFollowGrace))
+
+	var followed []*common.Block
+	for time.Now().Before(deadline) {
+		block := s.syncBuff.PullBlockWithin(seq, syncFollowGrace)
+		if block == nil {
+			break
+		}
+		s.commitPulledBlock(block)
+		followed = append(followed, block)
+		seq++
+	}
+
+	return followed
+}
+
+// commitPulledBlock writes a block that was pulled from the sync buffer to the ledger.
+func (s *BFTSynchronizer) commitPulledBlock(block *common.Block) {
+	seq := block.GetHeader().GetNumber()
+	if protoutil.IsConfigBlock(block) {
+		s.Support.WriteConfigBlock(block, nil)
+		s.Logger.Debugf("Fetched and committed config block [%d] from cluster", seq)
+	} else {
+		s.Support.WriteBlockSync(block, nil)
+		s.Logger.Debugf("Fetched and committed block [%d] from cluster", seq)
+	}
+
+	prevInLatestDecision := s.lastReconfig.InLatestDecision
+	s.lastReconfig = s.OnCommit(block)
+	s.lastReconfig.InLatestDecision = s.lastReconfig.InLatestDecision || prevInLatestDecision
+	s.Logger.Debugf("Last reconfig %+v", s.lastReconfig)
 }
