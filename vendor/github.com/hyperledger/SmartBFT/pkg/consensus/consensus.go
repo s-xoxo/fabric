@@ -135,7 +135,7 @@ func (c *Consensus) Start() error {
 	c.setNodes(c.Comm.Nodes())
 	c.Metrics.Initialize(c.nodes)
 
-	c.inFlight = &algorithm.InFlightData{}
+	c.inFlight = &algorithm.InFlightData{KeepEvidence: c.Config.EffectivePipelineDepth() > 1}
 
 	c.state = &algorithm.PersistedState{
 		InFlightProposal: c.inFlight,
@@ -376,6 +376,7 @@ func (c *Consensus) proposalMaker() *algorithm.ProposalMaker {
 		Barrier:                  c.PipelineBarrier,
 		AdaptiveDepth:            c.Config.AdaptiveDepth,
 		Backlog:                  c.controller.Backlog,
+		InFlight:                 c.inFlight,
 	}
 }
 

@@ -87,8 +87,9 @@ type PipelineView interface {
 	// LastProposal is the last proposal of the view: the last one proposed in it, or before any the highest
 	// of the proposals in flight it started with. nil if it has none.
 	LastProposal() *types.Proposal
-	// FollowerLag is how far the slowest follower that can still catch up lags behind the leader of the
-	// view, in delivered sequences; zero unless the view tracks it (Configuration.AdaptiveDepth).
+	// FollowerLag is how far the followers that can still catch up lag behind the leader of the view, in
+	// delivered sequences, not counting the f furthest behind; zero unless the view tracks it
+	// (Configuration.AdaptiveDepth).
 	FollowerLag() uint64
 }
 
@@ -447,6 +448,12 @@ func (c *Controller) startView(proposalSequence uint64) {
 		// len(tokens) + in flight + restored == W. With a depth of one this is one token when nothing was
 		// restored, none otherwise, as before.
 		restored := min(view.RestoredCount(), c.depth())
+		if restored > 0 && c.depth() > 1 {
+			// The proposals the view took over are in flight in it: their requests are not proposed again.
+			for _, proposal := range c.InFlight.proposalsFrom(proposalSequence, restored) {
+				c.RequestPool.Reserve(c.Verifier.RequestsFromProposal(proposal))
+			}
+		}
 		if tokens := c.depth() - restored; tokens > 0 && c.barrierEnabled() && view.BarrierRestored() {
 			// The view restored a barrier in flight: its tokens wait for the delivery of the barrier.
 			c.Logger.Debugf("Parking %d leader tokens behind the barrier the view restored", tokens)
@@ -463,7 +470,11 @@ func (c *Controller) startView(proposalSequence uint64) {
 	c.Logger.Infof("Starting view with number %d, sequence %d, and decisions %d", c.currViewNumber, proposalSequence, c.currDecisionsInView)
 }
 
-func (c *Controller) changeView(newViewNumber uint64, newProposalSequence uint64, newDecisionsInView uint64) {
+// changeView replaces the current view. discardInFlight tells that a view change decided what was in flight:
+// the proposals above the sequence the view starts at were discarded by it. A view that starts after a sync
+// keeps them, because this node saw nothing decide their fate and may have signed their commits. With a
+// depth of one there is nothing above that sequence either way.
+func (c *Controller) changeView(newViewNumber uint64, newProposalSequence uint64, newDecisionsInView uint64, discardInFlight bool) {
 	latestView := c.getCurrentViewNumber()
 	if latestView > newViewNumber {
 		c.Logger.Debugf("Got view change to %d but already at %d", newViewNumber, latestView)
@@ -485,11 +496,12 @@ func (c *Controller) changeView(newViewNumber uint64, newProposalSequence uint64
 
 	c.setCurrentViewNumber(newViewNumber)
 	c.setCurrentDecisionsInView(newDecisionsInView)
-	// D1: the view that starts at newProposalSequence knows nothing above it; whatever the previous view had in
-	// flight there was discarded by the view change (or belongs to the aborted instance) and must not be reported
-	// as in flight again. The argument is the new low watermark: on the sync path it is the synced sequence plus
-	// one, after sync() cleared up to the synced sequence, so what remains is at most the entry at the new low.
-	c.InFlight.clearAbove(newProposalSequence)
+	if discardInFlight || c.depth() == 1 {
+		// D1: the view that starts at newProposalSequence knows nothing above it; whatever the previous view had
+		// in flight there was discarded by the view change and must not be reported as in flight again. The
+		// entry at the sequence itself stays, as it always did.
+		c.InFlight.clearAbove(newProposalSequence)
+	}
 	if iAm, _ := c.iAmTheLeader(); iAm {
 		// Reopen the batcher before the view issues its leader tokens: the proposer takes a token as soon as
 		// it is issued, and discards it when the batcher is still closed from the view change.
@@ -628,7 +640,7 @@ func (c *Controller) run() {
 			c.decide(d)
 		case newView := <-c.viewChange:
 			c.Logger.Debugf("get newView from viewChange")
-			c.changeView(newView.viewNumber, newView.proposalSeq, 0)
+			c.changeView(newView.viewNumber, newView.proposalSeq, 0, true)
 		case view := <-c.abortViewChan:
 			c.abortView(view)
 		case <-c.stopChan:
@@ -638,14 +650,14 @@ func (c *Controller) run() {
 			view, seq, dec := c.sync()
 			c.MaybePruneRevokedRequests()
 			if view > 0 || seq > 0 {
-				c.changeView(view, seq, dec)
+				c.changeView(view, seq, dec, false)
 			} else {
 				c.Logger.Debugf("view and seq is zero")
 				vs := c.ViewSequences.Load()
 				if vs == nil {
 					c.Logger.Panicf("ViewSequences is nil")
 				}
-				c.changeView(c.getCurrentViewNumber(), vs.(ViewSequence).ProposalSeq, c.getCurrentDecisionsInView())
+				c.changeView(c.getCurrentViewNumber(), vs.(ViewSequence).ProposalSeq, c.getCurrentDecisionsInView(), false)
 			}
 		}
 	}
@@ -659,6 +671,7 @@ func (c *Controller) decide(d decision) {
 	}
 	c.Logger.Debugf("Node %d delivered proposal", c.ID)
 	c.removeDeliveredFromPool(d)
+	c.forgetStaleInFlight(d.proposal)
 	// The delivered proposal is no longer in flight; with a single entry in flight this keeps it (see pruneDelivered).
 	c.InFlight.pruneDelivered(proposalSequenceOf(d.proposal))
 	close(d.delivered)
@@ -699,7 +712,7 @@ func (c *Controller) decide(d decision) {
 	rotated := false
 	if c.checkIfRotate(md.GetBlackList()) {
 		c.Logger.Debugf("Restarting view to rotate the leader")
-		c.changeView(c.getCurrentViewNumber(), md.GetLatestSequence()+1, c.getCurrentDecisionsInView())
+		c.changeView(c.getCurrentViewNumber(), md.GetLatestSequence()+1, c.getCurrentDecisionsInView(), true)
 		c.Logger.Debugf("Restarting timers in request pool due to leader rotation")
 		c.RequestPool.RestartTimers()
 		rotated = true
@@ -835,6 +848,7 @@ func (c *Controller) sync() (viewNum uint64, seq uint64, decisions uint64) {
 	}
 
 	if latestDecisionMetadata != nil {
+		c.forgetStaleInFlight(latestDecision.Proposal)
 		c.maybePruneInFlight(latestDecisionMetadata)
 	}
 
@@ -844,6 +858,16 @@ func (c *Controller) sync() (viewNum uint64, seq uint64, decisions uint64) {
 	}
 
 	return newViewNum, newProposalSequence, newDecisionsInView
+}
+
+// forgetStaleInFlight forgets, with a pipeline depth above one, the proposals this node still holds in flight
+// that do not follow the given decided proposal (see InFlightData.forgetStale).
+func (c *Controller) forgetStaleInFlight(decided types.Proposal) {
+	seq := proposalSequenceOf(decided)
+	if dropped := c.InFlight.forgetStale(seq, decided); len(dropped) > 0 {
+		c.Logger.Infof("Node %d forgot %d proposals in flight that do not follow the decision of sequence %d, sequences %d to %d",
+			c.ID, len(dropped), seq, dropped[0], dropped[len(dropped)-1])
+	}
 }
 
 func (c *Controller) maybePruneInFlight(syncResultViewMD *protos.ViewMetadata) {

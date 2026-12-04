@@ -1329,6 +1329,9 @@ func (v *ViewChanger) processNewViewMsg(msg *protos.NewView) {
 			v.Logger.Warnf("Node %d is at sequence %d but the next proposal of the prefix has sequence %d, not changing the view", v.SelfID, mySequence, seq)
 			return
 		}
+		if !v.followsLastDecision(inFlightProposal) {
+			return
+		}
 		if !v.commitInFlightProposal(inFlightProposal) {
 			v.Logger.Warnf("Node %d was unable to commit the in flight proposal, not changing the view (proposal %d of %d of the prefix)", v.SelfID, i+1, len(prefix))
 			return
@@ -1364,6 +1367,31 @@ func (v *ViewChanger) processNewViewMsg(msg *protos.NewView) {
 	v.RequestsTimer.RestartTimers()
 	v.checkTimeout = false
 	v.backOffFactor = 1 // reset
+}
+
+// followsLastDecision tells whether this node may commit the given proposal of a view change's prefix, whose
+// turn has come: with a pipeline depth above one the proposal must verify as the one that follows this node's
+// last decision. The view change picks a proposal by what the nodes report as in flight, and with several
+// proposals in flight a node may report one that was built on a proposal that was never decided; with the
+// same claim from f faulty nodes it enters the prefix. No correct node signs its commit, so it is not
+// decided, and the view change is retried. With a depth of one the in-flight proposal always follows the
+// last decision, and is committed without being verified again, as it always was.
+func (v *ViewChanger) followsLastDecision(proposal *protos.Proposal) bool {
+	if v.depth() <= 1 {
+		return true
+	}
+	carried := types.Proposal{
+		VerificationSequence: int64(proposal.GetVerificationSequence()),
+		Metadata:             proposal.GetMetadata(),
+		Payload:              proposal.GetPayload(),
+		Header:               proposal.GetHeader(),
+	}
+	if _, err := v.Verifier.VerifyProposal(carried); err != nil {
+		v.Logger.Warnf("Node %d will not commit the in flight proposal with sequence %d, it does not follow its last decision: %v; not changing the view",
+			v.SelfID, proposalSequenceOf(carried), err)
+		return false
+	}
+	return true
 }
 
 func (v *ViewChanger) deliverDecision(proposal types.Proposal, signatures []types.Signature) {
@@ -1489,6 +1517,20 @@ func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success
 				},
 			},
 		},
+	}
+
+	if v.depth() > 1 && v.InFlight != nil {
+		// The commit this node is about to send is evidence it owes the next view change, like the commit of a
+		// proposal it prepared itself: the proposal is recorded as prepared, whatever this node held for the
+		// sequence before. What it holds above the sequence and does not follow this proposal goes first.
+		if dropped := v.InFlight.forgetStale(inFlightViewLatestSeq, *v.inFlightView.inFlightProposal); len(dropped) > 0 {
+			v.Logger.Infof("Node %d forgot %d proposals in flight that do not follow the in flight proposal with sequence %d, sequences %d to %d",
+				v.SelfID, len(dropped), inFlightViewLatestSeq, dropped[0], dropped[len(dropped)-1])
+		}
+		v.InFlight.StoreProposalAt(inFlightViewLatestSeq, *v.inFlightView.inFlightProposal)
+		if !v.InFlight.StorePrepares(inFlightViewNum, inFlightViewLatestSeq) {
+			v.Logger.Panicf("Node %d could not record the in flight proposal with sequence %d as prepared", v.SelfID, inFlightViewLatestSeq)
+		}
 	}
 
 	v.Logger.Debugf("Waiting two ticks before starting in-flight view")

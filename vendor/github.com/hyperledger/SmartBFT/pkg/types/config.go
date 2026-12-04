@@ -95,6 +95,8 @@ type Configuration struct {
 	AdaptiveBatch bool
 	// AdaptiveDepth, when true, lets a leader with a PipelineDepthMax above one keep fewer proposals in
 	// flight while a follower lags behind it, and return to PipelineDepthMax once that follower caught up.
+	// The f followers furthest behind are not counted, so the depth is lowered only in a cluster with more
+	// nodes than 3f+2.
 	// The default (false) keeps up to PipelineDepthMax proposals in flight at all times, and with a
 	// PipelineDepthMax of one the field has no effect.
 	AdaptiveDepth bool

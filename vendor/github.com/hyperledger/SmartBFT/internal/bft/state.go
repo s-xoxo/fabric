@@ -86,13 +86,16 @@ func (ps *PersistedState) storeProposal(proposed *protos.ProposedRecord) {
 	}
 	// Keyed by the pre-prepare's sequence, the one the commit that may follow it carries.
 	ps.InFlightProposal.StoreProposalAt(proposed.GetPrePrepare().GetSeq(), proposalToStore)
+	ps.InFlightProposal.attachProposed(proposed.GetPrePrepare().GetSeq(), proposed)
 }
 
 func (ps *PersistedState) storePrepared(commitMsg *protos.Message) {
 	cmt := commitMsg.GetCommit()
 	if !ps.InFlightProposal.StorePrepares(cmt.GetView(), cmt.GetSeq()) {
 		ps.Logger.Warnf("The commit of sequence %d names view %d but the proposal in flight under that sequence is of another view; not marking it prepared", cmt.GetSeq(), cmt.GetView())
+		return
 	}
+	ps.InFlightProposal.attachCommit(commitMsg)
 }
 
 func (ps *PersistedState) LoadNewViewIfApplicable() (*types.ViewAndSeq, error) {

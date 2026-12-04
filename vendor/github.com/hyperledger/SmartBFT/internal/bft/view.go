@@ -118,6 +118,9 @@ type View struct {
 	// view started; the view reads a sequence from it when its accepted window reaches it. nil with a depth
 	// of one.
 	Backlog *MessageBacklog
+	// InFlight is what this node has in flight, to refuse a second proposal for a sequence of this view;
+	// not used with a depth of one.
+	InFlight *InFlightData
 	// Runtime
 	backlogNext           uint64 // the lowest sequence not read from the backlog yet
 	lastVotedProposalByID map[uint64]*protos.Commit
@@ -302,7 +305,8 @@ func (v *View) setup() {
 			if r.commit != nil {
 				slot.phase = slotPrepared
 			}
-			if v.SelfID == v.LeaderID {
+			if v.SelfID == v.LeaderID || v.depth() > 1 {
+				// A follower of a pipelined view keeps it too, to recognise the one its leader sends again.
 				slot.prePrepare = r.prePrepare()
 			}
 			if v.isBarrier(slot) {
@@ -552,8 +556,17 @@ func (v *View) waitsInBacklog(seq uint64) bool {
 }
 
 // stepWindow steps every sequence in [low, low+W) once, in order, stopping at the first gap.
+//
+// A commit is signed for a sequence only once every lower sequence of the window is prepared here (or beyond).
+// A view change keeps the sequences up to the first one that no quorum member reports as prepared and discards
+// the rest; a commit signed above a sequence that is merely proposed could gather a quorum of signatures and
+// then be discarded, leaving two signed proposals for one sequence. With this order, a quorum of commits for a
+// sequence means f+1 correct nodes prepared every sequence below it, so none of those can be judged undecided.
+// Prepares are still sent and counted for the whole window at once. With a depth of one there is no lower
+// sequence and nothing changes.
 func (v *View) stepWindow() {
 	low, depth := v.ProposalSequence, v.depth()
+	lowerPrepared := true
 	for seq := low; seq < low+depth; seq++ {
 		slot := v.slots[seq]
 		if slot == nil {
@@ -575,7 +588,12 @@ func (v *View) stepWindow() {
 				v.Comm.BroadcastConsensus(slot.lastBroadcastSent) // broadcast here serves also recovery
 				slot.prepareBroadcast = true
 			}
-			v.stepPrepares(slot)
+			if lowerPrepared {
+				v.stepPrepares(slot)
+			}
+		}
+		if slot.phase < slotPrepared {
+			lowerPrepared = false // the prepares of the sequences above stay queued until this one is prepared
 		}
 		if slot.phase == slotPrepared {
 			if !slot.commitBroadcast {
@@ -796,9 +814,19 @@ func (v *View) processProposal(slot *seqState) bool {
 		return false
 	}
 
+	seq := slot.seq
+	if v.depth() > 1 && v.InFlight.conflicts(v.Number, seq, proposal.Digest()) {
+		// This node already holds another proposal of this view for the sequence, from an instance of the view
+		// that ended (a sync restarts the view with the same number). It may have signed a commit for that
+		// one, so it neither prepares a second proposal nor forgets the first.
+		v.Logger.Warnf("%d received from %d a second proposal for sequence %d of view %d", v.SelfID, v.LeaderID, seq, v.Number)
+		v.FailureDetector.Complain(v.Number, false)
+		v.stop()
+		return false
+	}
+
 	v.MetricsView.CountTxsInBatch.Set(float64(len(requests)))
 
-	seq := slot.seq
 	v.recordPrePrepareBegin(seq)
 
 	prepareMessage := v.createPrepare(seq, proposal)
@@ -1361,27 +1389,44 @@ func (v *View) recordFollowerVote(sender, seq uint64, m *protos.Message) {
 	}
 }
 
-// updateFollowerLag computes, after a delivery, how far the slowest follower that can still catch up lags
-// behind the low watermark: the number of delivered sequences above the highest one it voted for. A
-// follower that lags by more than followerLagLimit no longer keeps what the leader sends and has to sync
-// (or is down); waiting for it does not help, so it is left out.
+// updateFollowerLag computes, after a delivery, how far the followers lag behind the low watermark: the
+// number of delivered sequences above the highest one a follower voted for. The f followers furthest behind
+// are left out, so that f nodes cannot lower the depth by withholding their votes, and so is a follower that
+// lags by more than followerLagLimit: it no longer keeps what the leader sends and has to sync (or is down),
+// and waiting for it does not help. What is reported is the largest lag among the rest.
+//
+// With N = 3f+1 or 3f+2 the followers that are left make up the quorum with the leader, and a delivery needs
+// the vote of each of them: the lag is then always zero. It can be above zero only with N = 3f+3.
 func (v *View) updateFollowerLag() {
 	if v.followerNext == nil {
 		return
 	}
 	low, limit := v.ProposalSequence, followerLagLimit(v.depth())
-	var lag uint64
+	lags := make([]uint64, 0, len(v.followerNext))
 	for _, next := range v.followerNext {
-		if next >= low || low-next > limit {
+		if next >= low {
+			lags = append(lags, 0)
 			continue
 		}
-		lag = max(lag, low-next)
+		lags = append(lags, low-next)
+	}
+	slices.Sort(lags)
+	_, f := computeQuorum(v.N)
+	lags = lags[:max(len(lags)-f, 0)]
+
+	var lag uint64
+	for _, behind := range slices.Backward(lags) {
+		if behind <= limit {
+			lag = behind
+			break
+		}
 	}
 	v.followerLag.Store(lag)
 }
 
-// FollowerLag returns how far the slowest follower that can still catch up lags behind this leader, as of
-// the last delivery. It is zero on a follower, with a depth of one, and without AdaptiveDepth.
+// FollowerLag returns how far the followers that can still catch up lag behind this leader as of the last
+// delivery, not counting the f furthest behind. It is zero on a follower, with a depth of one, and without
+// AdaptiveDepth.
 func (v *View) FollowerLag() uint64 {
 	return v.followerLag.Load()
 }
