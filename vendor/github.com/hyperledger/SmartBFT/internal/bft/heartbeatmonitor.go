@@ -233,10 +233,10 @@ func (hm *HeartbeatMonitor) handleHeartBeat(sender uint64, hb *smartbftprotos.He
 
 	active, ourSeq := hm.viewActive(hb)
 	if active && !artificial {
-		// A follower behind the leader by no more than the sequences it accepts messages for holds what it
-		// needs to catch up, and syncs only if it stays behind without progress; further behind than that it
-		// syncs right away. With depth 1 that is one sequence, and above it see acceptDepth.
-		behindAtMost := acceptDepth(hm.PipelineDepth)
+		// A follower behind the leader by no more than the sequences it holds messages for has what it needs
+		// to catch up, and syncs only if it stays behind without progress; further behind than that it syncs
+		// right away. With depth 1 that is one sequence, and above it see catchUpDepth.
+		behindAtMost := catchUpDepth(hm.PipelineDepth)
 		if ourSeq+behindAtMost < hb.GetSeq() {
 			hm.logger.Debugf("Heartbeat sequence is bigger than expected, leader's sequence is %d and ours is %d, syncing and ignoring", hb.GetSeq(), ourSeq)
 			hm.handler.Sync()

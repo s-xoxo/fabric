@@ -418,6 +418,9 @@ type ProposalMaker struct {
 	Barrier api.PipelineBarrier
 	// AdaptiveDepth makes the leader of a view with a depth above one track the lag of its followers.
 	AdaptiveDepth bool
+	// Backlog is where a view with a depth above one finds the messages of the sequences above the ones it
+	// accepts, and those that arrived before it started; nil with a depth of one.
+	Backlog *MessageBacklog
 }
 
 // NewProposer returns a new view
@@ -451,6 +454,7 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 		PrePrepareResendInterval: pm.PrePrepareResendInterval,
 		Barrier:                  pm.Barrier,
 		AdaptiveDepth:            pm.AdaptiveDepth,
+		Backlog:                  pm.Backlog,
 	}
 
 	view.ViewSequences.Store(ViewSequence{
@@ -747,6 +751,22 @@ func acceptDepth(depth uint64) uint64 {
 		return 1
 	}
 	return storedWindows * depth
+}
+
+// keptWindows is how many windows of sequences above its low watermark a node with a depth above one keeps
+// messages for outside its view (MessageBacklog). It bounds how far the other nodes may move on while a node
+// synchronizes, for the node to continue from the sequence it synchronized to: a synchronization that takes
+// longer than the others take to decide that many sequences is followed by another one.
+const keptWindows = 16
+
+// catchUpDepth returns how far above its low watermark a node with the given pipeline depth holds messages
+// for, in its view or in the backlog, and so how far behind the leader it may be without synchronizing: with
+// depth 1 there is no backlog and it is acceptDepth, above it keptWindows windows.
+func catchUpDepth(depth uint64) uint64 {
+	if depth <= 1 {
+		return acceptDepth(depth)
+	}
+	return keptWindows * depth
 }
 
 // followerLagLimit is the lag above which a leader stops waiting for a follower (View.FollowerLag): the

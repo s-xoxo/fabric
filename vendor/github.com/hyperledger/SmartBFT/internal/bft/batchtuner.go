@@ -20,7 +20,7 @@ const (
 	tunerReasonReset     = "RESET"             // Reset: back to (CInit, T0)
 	tunerReasonRelax     = "RELAX"             // idle relaxation towards (CInit, T0)
 	tunerReasonDrain     = "DRAIN"             // request-age guard: maximal throughput (CCap, TMin)
-	tunerReasonGuardDown = "GUARD_DOWN"        // round-latency guard: count reduced
+	tunerReasonGuardDown = "GUARD_DOWN"        // round-latency guard, without a backlog: count reduced
 	tunerReasonFull      = "FULL"              // full batches with a backlog: count increased
 	tunerReasonHighFill  = "TIMEOUT_HIGH_FILL" // almost full batches closed by the timeout: timeout lengthened
 	tunerReasonLowFill   = "TIMEOUT_LOW_FILL"  // nearly empty batches closed by the timeout: timeout shortened
@@ -256,7 +256,8 @@ type batchSample struct {
 // Control law (one knob per signal, hysteresis of K consecutive decisions, multiplicative steps, clamps):
 //
 //	G1 drain  : oldest request age >= ThetaA * ForwardTimeout      -> (CCap, TMin)
-//	G2 latency: fast latency > Gamma * min over RefWindow decisions -> C *= Down, remember the ceiling for CeilHold
+//	G2 latency: fast latency > Gamma * min over RefWindow decisions,
+//	            and no backlog                                      -> C *= Down, remember the ceiling for CeilHold
 //	R1 full   : K full batches in a row and a backlog remains       -> C *= Up (not above the remembered ceiling)
 //	R2 high   : K timeout batches with fill >= PhiHi                -> T *= Up
 //	R3 low    : K timeout batches with fill <  PhiLo                -> T *= Down
@@ -407,8 +408,11 @@ func (t *BatchTuner) OnDecision(seq uint64) {
 		return
 	}
 	// G2: the round latency rose well above its recent minimum -> the batches make the rounds heavy, reduce C.
-	// Not armed before the reference window is full (warm-up).
-	if lRef := t.referenceLatency(); t.decisions >= t.cfg.RefWindow && lRef > 0 && t.lFast > t.cfg.Gamma*lRef && t.c > t.cfg.CMin {
+	// Not armed before the reference window is full (warm-up), and not while requests wait in the pool: a round
+	// of a bigger batch takes longer than the rounds of the smaller batches the reference was taken from, but
+	// it orders more, and with a backlog a smaller batch only leaves more requests waiting for a later round.
+	// What a waiting request is protected by is G1.
+	if lRef := t.referenceLatency(); backlog == 0 && t.decisions >= t.cfg.RefWindow && lRef > 0 && t.lFast > t.cfg.Gamma*lRef && t.c > t.cfg.CMin {
 		t.countGuardTrip(api.GuardLatency)
 		t.cCeil, t.cCeilLeft = t.c, t.cfg.CeilHold
 		t.resetStreaks()

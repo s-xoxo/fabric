@@ -197,7 +197,7 @@ github.com/gorilla/mux
 # github.com/grpc-ecosystem/grpc-gateway/v2 v2.32.0
 ## explicit; go 1.26.0
 github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options
-# github.com/hyperledger/SmartBFT v1.0.2 => github.com/s-xoxo/SmartBFT v1.0.3-0.20261204041558-e9bb140a67af
+# github.com/hyperledger/SmartBFT v1.0.2 => github.com/s-xoxo/SmartBFT v1.0.3-0.20261204061342-69c9304357a1
 ## explicit; go 1.27.3
 github.com/hyperledger/SmartBFT/internal/bft
 github.com/hyperledger/SmartBFT/pkg/api
@@ -753,4 +753,4 @@ google.golang.org/protobuf/types/known/timestamppb
 # gopkg.in/alecthomas/kingpin.v2 v2.2.6
 ## explicit
 gopkg.in/alecthomas/kingpin.v2
-# github.com/hyperledger/SmartBFT => github.com/s-xoxo/SmartBFT v1.0.3-0.20261204041558-e9bb140a67af
+# github.com/hyperledger/SmartBFT => github.com/s-xoxo/SmartBFT v1.0.3-0.20261204061342-69c9304357a1

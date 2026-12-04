@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,7 +66,7 @@ type Pool struct {
 	submittedChan  chan struct{}
 	sizeBytes      uint64
 	delMap         map[types.RequestInfo]struct{}
-	delSlice       []types.RequestInfo
+	delSlice       []processedRequest
 
 	// count and bytes mirror len(existMap) and sizeBytes, updated under the lock at the same points,
 	// so that Size and SizeBytes can be read without taking the lock.
@@ -76,6 +77,12 @@ type Pool struct {
 	// are part of a proposal in flight. They are a subset of existMap and sizeBytes, kept under the lock.
 	reservedCount int
 	reservedBytes uint64
+}
+
+// processedRequest is a request that has left the pool, and the time at which it did.
+type processedRequest struct {
+	info types.RequestInfo
+	at   time.Time
 }
 
 // requestItem captures request related information
@@ -98,6 +105,12 @@ type PoolOptions struct {
 	RequestMaxBytes   uint64
 	SubmitTimeout     time.Duration
 	Metrics           *api.MetricsRequestPool
+	// ProcessedMemory is for how long the pool remembers a request that has left it, so that a copy of it
+	// that arrives later is refused and not ordered a second time. Such a copy comes from a node that is behind:
+	// it holds the request until it delivers the decision, and forwards it to the leader when its forward timeout
+	// expires. Zero remembers the newest defaultSizeOfDelElements requests only, whatever their age, which at a
+	// high enough rate is less than a forward timeout.
+	ProcessedMemory time.Duration
 }
 
 // NewPool constructs new requests pool
@@ -135,7 +148,7 @@ func NewPool(log api.Logger, inspector api.RequestInspector, th RequestTimeoutHa
 		options:        options,
 		submittedChan:  submittedChan,
 		delMap:         make(map[types.RequestInfo]struct{}),
-		delSlice:       make([]types.RequestInfo, 0, defaultSizeOfDelElements),
+		delSlice:       make([]processedRequest, 0, defaultSizeOfDelElements),
 	}
 
 	go func() {
@@ -187,6 +200,7 @@ func (rp *Pool) ChangeOptions(th RequestTimeoutHandler, options PoolOptions) {
 	rp.options.AutoRemoveTimeout = options.AutoRemoveTimeout
 	rp.options.RequestMaxBytes = options.RequestMaxBytes
 	rp.options.SubmitTimeout = options.SubmitTimeout
+	rp.options.ProcessedMemory = options.ProcessedMemory
 
 	rp.timeoutHandler = th
 
@@ -503,7 +517,7 @@ func (rp *Pool) moveToDelSlice(requestInfo types.RequestInfo) {
 	}
 
 	rp.delMap[requestInfo] = struct{}{}
-	rp.delSlice = append(rp.delSlice, requestInfo)
+	rp.delSlice = append(rp.delSlice, processedRequest{info: requestInfo, at: time.Now()})
 }
 
 func (rp *Pool) eraseFromDelSlice() {
@@ -519,9 +533,14 @@ func (rp *Pool) eraseFromDelSlice() {
 	defer rp.lock.Unlock()
 
 	n := len(rp.delSlice) - defaultSizeOfDelElements
+	if rp.options.ProcessedMemory > 0 {
+		// the slice is in the order of removal, so those that are still remembered follow those that are not
+		horizon := time.Now().Add(-rp.options.ProcessedMemory)
+		n = sort.Search(n, func(i int) bool { return !rp.delSlice[i].at.Before(horizon) })
+	}
 
 	for _, r := range rp.delSlice[:n] {
-		delete(rp.delMap, r)
+		delete(rp.delMap, r.info)
 	}
 
 	rp.delSlice = rp.delSlice[n:]

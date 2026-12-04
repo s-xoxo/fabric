@@ -157,6 +157,7 @@ func (c *Consensus) Start() error {
 		RequestMaxBytes:   c.Config.RequestMaxBytes,
 		SubmitTimeout:     c.Config.RequestPoolSubmitTimeout,
 		Metrics:           c.Metrics.MetricsRequestPool,
+		ProcessedMemory:   c.processedMemory(),
 	}
 	c.submittedChan = make(chan struct{}, 1)
 	c.Pool = algorithm.NewPool(c.Logger, c.RequestInspector, c.controller, opts, c.submittedChan)
@@ -237,6 +238,7 @@ func (c *Consensus) reconfig(reconfig types.Reconfig) {
 		AutoRemoveTimeout: c.Config.RequestAutoRemoveTimeout,
 		RequestMaxBytes:   c.Config.RequestMaxBytes,
 		SubmitTimeout:     c.Config.RequestPoolSubmitTimeout,
+		ProcessedMemory:   c.processedMemory(),
 	}
 	c.Pool.ChangeOptions(c.controller, opts) // TODO handle reconfiguration of queue size in the pool
 	c.continueCreateComponents()
@@ -336,6 +338,18 @@ func (c *Consensus) SubmitRequest(req []byte) error {
 	return c.controller.SubmitRequest(req)
 }
 
+// processedMemory is for how long the request pool remembers the requests that have left it. With a pipeline a
+// node may be behind by more than its forward timeout while the leader goes on at full rate, and the request it
+// then forwards must still be known to the leader as processed: such a node gives up on the request when its
+// complain timeout expires, so the two timeouts together bound how late a copy can arrive. Without a pipeline
+// the pool keeps its original memory.
+func (c *Consensus) processedMemory() time.Duration {
+	if c.Config.EffectivePipelineDepth() <= 1 {
+		return 0
+	}
+	return c.Config.RequestForwardTimeout + c.Config.RequestComplainTimeout
+}
+
 func (c *Consensus) proposalMaker() *algorithm.ProposalMaker {
 	return &algorithm.ProposalMaker{
 		DecisionsPerLeader: c.Config.DecisionsPerLeader,
@@ -361,6 +375,7 @@ func (c *Consensus) proposalMaker() *algorithm.ProposalMaker {
 		PrePrepareResendInterval: c.prePrepareResendInterval(),
 		Barrier:                  c.PipelineBarrier,
 		AdaptiveDepth:            c.Config.AdaptiveDepth,
+		Backlog:                  c.controller.Backlog,
 	}
 }
 
@@ -459,6 +474,7 @@ func (c *Consensus) createComponents() {
 		DecisionsPerLeader: c.Config.DecisionsPerLeader,
 		PipelineDepth:      c.Config.EffectivePipelineDepth(),
 		Barrier:            c.PipelineBarrier,
+		Backlog:            algorithm.NewMessageBacklog(c.Config.EffectivePipelineDepth()),
 		Verifier:           c.Verifier,
 		Logger:             c.Logger,
 		Assembler:          c.Assembler,

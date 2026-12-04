@@ -111,7 +111,10 @@ type Controller struct {
 	PipelineDepth uint64
 	// Barrier tells which proposals are barriers (api.PipelineBarrier): with a depth above one the leader
 	// proposes nothing after a barrier until it is delivered. nil means no proposal is a barrier.
-	Barrier     api.PipelineBarrier
+	Barrier api.PipelineBarrier
+	// Backlog keeps the pre-prepares and votes this node receives as a follower outside the view, for the
+	// view that starts after a synchronization (MessageBacklog); nil with a depth of one.
+	Backlog     *MessageBacklog
 	RequestPool RequestPool
 	Batcher     Batcher
 	// BatchTuner adjusts the Batcher's parameters from what the leader observes (AdaptiveBatch).
@@ -362,6 +365,11 @@ func (c *Controller) ProcessMessages(sender uint64, m *protos.Message) {
 		c.currViewLock.RLock()
 		view := c.currView
 		c.currViewLock.RUnlock()
+		if c.Backlog != nil { // before the view gets the message, so that what the view drops is held
+			if leader := c.leaderID(); leader != c.ID {
+				c.Backlog.Add(c.getCurrentViewNumber(), leader, sender, m)
+			}
+		}
 		view.HandleMessage(sender, m)
 		c.ViewChanger.HandleViewMessage(sender, m)
 		if sender == c.leaderID() {
