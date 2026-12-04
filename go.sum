@@ -212,8 +212,8 @@ github.com/rogpeppe/go-internal v1.9.0/go.mod h1:WtVeX8xhTBvf0smdhujwtBcq4Qrzq/f
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
 github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
-github.com/s-xoxo/SmartBFT v1.0.3-0.20261203132528-3985d7750289 h1:RjmYPphCXZAX5b8knE5xBPQW4Eg3Ki8Gc+SFEYm+4s0=
-github.com/s-xoxo/SmartBFT v1.0.3-0.20261203132528-3985d7750289/go.mod h1:afFtxfRLBUAkVi+upOhyCOeuxR8lMxZefD34LK0sB0s=
+github.com/s-xoxo/SmartBFT v1.0.3-0.20261204041558-e9bb140a67af h1:7zcES/onRKrhS7fHuKoDlKPxukJfiHYWXW+hbfTOH8k=
+github.com/s-xoxo/SmartBFT v1.0.3-0.20261204041558-e9bb140a67af/go.mod h1:afFtxfRLBUAkVi+upOhyCOeuxR8lMxZefD34LK0sB0s=
 github.com/sagikazarmark/locafero v0.12.0 h1:/NQhBAkUb4+fH1jivKHWusDYFjMOOKU88eegjfxfHb4=
 github.com/sagikazarmark/locafero v0.12.0/go.mod h1:sZh36u/YSZ918v0Io+U9ogLYQJ9tLLBmM4eneO6WwsI=
 github.com/spf13/afero v1.15.0 h1:b/YBCLWAJdFWJTN9cLhiXXcD7mzKn9Dm86dNnfyQw1I=

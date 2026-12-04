@@ -568,16 +568,17 @@ func (c *Controller) propose(view Proposer) {
 		c.acquireLeaderTokens(view, 1) // try again later (R5)
 		return
 	}
-	if c.BatchTuner != nil {
-		// The parameters NextBatch just used: only this goroutine changes them, right before the token is reacquired.
-		c.BatchTuner.OnBatch(nextBatch, c.Batcher.BatchParams())
-	}
 	if view.Stopped() {
 		// The view stopped while the batch was built; its requests stay in the pool for the next view.
 		return
 	}
 	metadata := view.GetMetadata()
 	proposal := c.assemble(view, metadata, nextBatch)
+	if c.BatchTuner != nil {
+		// The parameters NextBatch just used: only this goroutine changes them, right before the token is reacquired.
+		// The sequence is what the decision of this proposal is matched by.
+		c.BatchTuner.OnBatch(proposalSequenceOf(proposal), nextBatch, c.Batcher.BatchParams())
+	}
 	if c.depth() > 1 {
 		// The requests of a proposal in flight are not batched again until it is delivered or the view ends.
 		// Only those the assembler put in the proposal: what it left out of the batch is batched again right
@@ -705,7 +706,7 @@ func (c *Controller) decide(d decision) {
 	if iAm, _ := c.iAmTheLeader(); iAm {
 		if c.BatchTuner != nil {
 			// The delivered requests are out of the pool; adjust the parameters the next NextBatch call reads.
-			c.BatchTuner.OnDecision()
+			c.BatchTuner.OnDecision(md.GetLatestSequence())
 		}
 		// R2: the delivered proposal frees one slot of the pipeline; a delivered barrier also frees the
 		// tokens that were parked behind it.

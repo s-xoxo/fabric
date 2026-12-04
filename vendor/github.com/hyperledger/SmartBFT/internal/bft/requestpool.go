@@ -310,16 +310,26 @@ func (rp *Pool) SizeBytes() uint64 {
 	return rp.bytes.Load()
 }
 
-// OldestAge returns how long the oldest request in the pool has been waiting, or 0 if the pool is empty.
-func (rp *Pool) OldestAge() time.Duration {
+// Waiting returns the number of requests in the pool that are not part of a proposal in flight (not reserved).
+func (rp *Pool) Waiting() int {
 	rp.lock.RLock()
 	defer rp.lock.RUnlock()
 
-	front := rp.fifo.Front()
-	if front == nil {
-		return 0
+	return rp.fifo.Len() - rp.reservedCount
+}
+
+// OldestWaitingAge returns how long the oldest request that is not part of a proposal in flight (not reserved)
+// has been in the pool, or 0 if there is none.
+func (rp *Pool) OldestWaitingAge() time.Duration {
+	rp.lock.RLock()
+	defer rp.lock.RUnlock()
+
+	for element := rp.fifo.Front(); element != nil; element = element.Next() {
+		if item := element.Value.(*requestItem); !item.reserved {
+			return time.Since(item.additionTimestamp)
+		}
 	}
-	return time.Since(front.Value.(*requestItem).additionTimestamp)
+	return 0
 }
 
 // NextRequests returns the next requests to be batched.

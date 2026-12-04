@@ -224,13 +224,17 @@ func (c TunerConfig) normalised() TunerConfig {
 }
 
 // PoolStats are the request pool signals the tuner reads once per decision. *Pool implements it.
+// Both leave out the requests of the proposals in flight (with a pipeline depth above one the pool still
+// holds them): they are neither a backlog a bigger batch could take nor requests a batch is keeping waiting.
 type PoolStats interface {
-	Size() int
-	OldestAge() time.Duration
+	Waiting() int
+	OldestWaitingAge() time.Duration
 }
 
 // batchSample is a proposed batch waiting for its decision.
 type batchSample struct {
+	seq        uint64 // the sequence it was proposed with
+	gen        uint64 // the parameter generation it was built in
 	n          int
 	bytes      uint64
 	params     BatchParams
@@ -240,8 +244,14 @@ type batchSample struct {
 // BatchTuner adjusts the batcher's maximal request count (C) and timeout (T) from what the leader observes:
 // whether a batch was closed full or by the timeout and how full it was, the pool backlog, the age of the
 // oldest waiting request and the propose-to-decide latency. It has no goroutine: the controller calls OnBatch
-// after NextBatch returned a batch, OnIdle after NextBatch returned nothing, OnDecision before the leader token
+// when it proposes a batch, OnIdle after NextBatch returned nothing, OnDecision before the leader token
 // is reacquired after a decision, and Reset when a view starts on the leader.
+//
+// With a pipeline depth above one several proposals are in flight. Each decision is matched to the sample of its
+// own proposal by sequence, so the latency is the one of that proposal. A parameter change reaches only the batches
+// built after it: the decisions of the batches that were already in flight still feed the latency estimate, but
+// they are not evidence about the new parameters, so neither the latency guard nor the rules R1-R3 act on them.
+// With a depth of one there is at most one sample and it was always built with the current parameters.
 //
 // Control law (one knob per signal, hysteresis of K consecutive decisions, multiplicative steps, clamps):
 //
@@ -276,7 +286,8 @@ type BatchTuner struct {
 
 	lastBatchAt time.Time // when a non-empty batch was last proposed
 	lastRelaxAt time.Time
-	pending     *batchSample // the proposed batch awaiting its decision (at most one with a depth of 1)
+	inFlight    []batchSample // the proposed batches awaiting their decisions, by sequence (at most the pipeline depth)
+	gen         uint64        // counts the parameter changes: a sample of an earlier generation is stale evidence
 }
 
 // NewBatchTuner creates a tuner that drives the given batcher, starting at (CInit, T0).
@@ -308,8 +319,9 @@ func (t *BatchTuner) Config() TunerConfig {
 	return t.cfg
 }
 
-// OnBatch records a batch the leader is about to propose, with the parameters NextBatch used to build it.
-func (t *BatchTuner) OnBatch(batch [][]byte, p BatchParams) {
+// OnBatch records a batch the leader is about to propose with the given sequence, with the parameters NextBatch
+// used to build it.
+func (t *BatchTuner) OnBatch(seq uint64, batch [][]byte, p BatchParams) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var bytes uint64
@@ -317,7 +329,11 @@ func (t *BatchTuner) OnBatch(batch [][]byte, p BatchParams) {
 		bytes += uint64(len(r))
 	}
 	now := t.now()
-	t.pending = &batchSample{n: len(batch), bytes: bytes, params: p, proposedAt: now}
+	// Sequences are proposed in order: a sample with this sequence or a later one is of a proposal that was replaced.
+	for len(t.inFlight) > 0 && t.inFlight[len(t.inFlight)-1].seq >= seq {
+		t.inFlight = t.inFlight[:len(t.inFlight)-1]
+	}
+	t.inFlight = append(t.inFlight, batchSample{seq: seq, gen: t.gen, n: len(batch), bytes: bytes, params: p, proposedAt: now})
 	t.lastBatchAt = now
 }
 
@@ -347,14 +363,14 @@ func (t *BatchTuner) OnIdle() {
 	t.apply(newC, newT, tunerReasonRelax)
 }
 
-// OnDecision is called on the leader after a decision was delivered and the delivered requests were removed from
-// the pool, right before the leader token is reacquired. It consumes the pending sample and applies the control law.
-func (t *BatchTuner) OnDecision() {
+// OnDecision is called on the leader after the decision with the given sequence was delivered and the delivered
+// requests were removed from the pool, right before the leader token is reacquired. It consumes the sample of that
+// proposal and applies the control law.
+func (t *BatchTuner) OnDecision(seq uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := t.pending
-	t.pending = nil
-	if s == nil {
+	s, found := t.takeSample(seq)
+	if !found {
 		// A decision this tuner did not propose (e.g. an in-flight proposal restored from the WAL): no sample.
 		return
 	}
@@ -374,8 +390,8 @@ func (t *BatchTuner) OnDecision() {
 
 	full := s.n >= int(s.params.MaxMsgCount) || s.bytes >= s.params.MaxSizeBytes
 	phi := float64(s.n) / float64(s.params.MaxMsgCount)
-	backlog := t.pool.Size()
-	age := t.pool.OldestAge()
+	backlog := t.pool.Waiting()
+	age := t.pool.OldestWaitingAge()
 
 	// G1: a request has waited in the leader's pool for too long -> maximal throughput, before the forward
 	// timeout and the complaints it leads to fire.
@@ -383,6 +399,11 @@ func (t *BatchTuner) OnDecision() {
 		t.countGuardTrip(api.GuardDrain)
 		t.resetStreaks()
 		t.apply(t.cfg.CCap, t.cfg.TMin, tunerReasonDrain)
+		return
+	}
+	if s.gen != t.gen {
+		// The batch was built before the last parameter change (it was in flight when the change was made):
+		// what it shows is the effect of the previous parameters.
 		return
 	}
 	// G2: the round latency rose well above its recent minimum -> the batches make the rounds heavy, reduce C.
@@ -444,7 +465,7 @@ func (t *BatchTuner) OnDecision() {
 func (t *BatchTuner) Reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.pending = nil
+	t.inFlight = t.inFlight[:0]
 	t.lFast = 0
 	t.lWinPos, t.lWinCount, t.decisions = 0, 0, 0
 	t.resetStreaks()
@@ -452,6 +473,22 @@ func (t *BatchTuner) Reset() {
 	now := t.now()
 	t.lastBatchAt, t.lastRelaxAt = now, now
 	t.apply(t.cfg.CInit, t.cfg.T0, tunerReasonReset)
+}
+
+// takeSample removes and returns the sample of the proposal with the given sequence, along with the samples of
+// earlier proposals (decisions arrive in order, so those were not decided in a way this tuner saw).
+func (t *BatchTuner) takeSample(seq uint64) (batchSample, bool) {
+	var s batchSample
+	found := false
+	drop := 0
+	for drop < len(t.inFlight) && t.inFlight[drop].seq <= seq {
+		if t.inFlight[drop].seq == seq {
+			s, found = t.inFlight[drop], true
+		}
+		drop++
+	}
+	t.inFlight = append(t.inFlight[:0], t.inFlight[drop:]...)
+	return s, found
 }
 
 func (t *BatchTuner) resetStreaks() {
@@ -511,6 +548,7 @@ func (t *BatchTuner) apply(c uint64, d time.Duration, why string) {
 		t.countAdjustment(api.BatchParamTimeout, api.DirectionDown)
 	}
 	t.c, t.t = c, d
+	t.gen++
 	t.batcher.SetBatchParams(BatchParams{MaxMsgCount: c, MaxSizeBytes: t.cfg.SFixed, Timeout: d})
 	t.logger.Debugf("Adaptive batch: max count %d, timeout %s (%s)", c, d, why)
 }
