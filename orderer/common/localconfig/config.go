@@ -278,12 +278,16 @@ func (c *configCache) load() (*TopLevel, error) {
 	defer c.mutex.Unlock()
 	serializedConf, ok := c.cache[config.ConfigFileUsed()]
 	if !ok {
-		err := config.EnhancedExactUnmarshal(&uconf)
+		// The configuration is returned in its serialized form on the first load as well: the values of the
+		// untyped Consensus section change type when serialized (an integer comes back as a float64), and a
+		// caller must not get one type on the first load and another one afterwards.
+		var loaded TopLevel
+		err := config.EnhancedExactUnmarshal(&loaded)
 		if err != nil {
 			return nil, fmt.Errorf("Error unmarshalling config into struct: %w", err)
 		}
 
-		serializedConf, err = json.Marshal(uconf, jsonOptions...)
+		serializedConf, err = json.Marshal(loaded, jsonOptions...)
 		if err != nil {
 			return nil, err
 		}
